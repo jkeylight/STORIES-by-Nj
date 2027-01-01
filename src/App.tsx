@@ -3,6 +3,28 @@ import { useLenis } from "./lib/lenis";
 import { ensureSeedDocument } from "./lib/db";
 import { openDoc, type OpenDoc } from "./lib/crdt";
 import { Editor } from "./components/Editor";
+import { StoryboardGrid } from "./components/storyboard/StoryboardGrid";
+import type { ShotData } from "./lib/storyboard/constants";
+
+// Mock shots for the grid cut — DB-fed shots are the next vector
+// (BRIDGE TAURI SQL). Values are drawn from the DB CHECK-constraint enums
+// so mock and persisted rows stay 1:1.
+const MOCK_SHOTS: ShotData[] = [
+  { id: "s1", order: 1, shotType: "Wide", cameraMovement: "Static", lens: "24mm", localImagePath: null },
+  { id: "s2", order: 2, shotType: "Medium", cameraMovement: "Dolly In", lens: "50mm", localImagePath: null },
+  { id: "s3", order: 3, shotType: "Close-up", cameraMovement: "Handheld", lens: "85mm", localImagePath: null },
+  { id: "s4", order: 4, shotType: "OTS", cameraMovement: "Pan Right", lens: "50mm", localImagePath: null },
+  { id: "s5", order: 5, shotType: "Two Shot", cameraMovement: "Static", lens: "35mm", localImagePath: null },
+  { id: "s6", order: 6, shotType: "Insert", cameraMovement: "Tilt Down", lens: "100mm", localImagePath: null },
+  { id: "s7", order: 7, shotType: "Extreme Close-up", cameraMovement: "Static", lens: "100mm", localImagePath: null },
+  { id: "s8", order: 8, shotType: "Wide", cameraMovement: "Crane", lens: "24mm", localImagePath: null },
+  { id: "s9", order: 9, shotType: "Medium", cameraMovement: "Steadicam", lens: "35mm", localImagePath: null },
+  { id: "s10", order: 10, shotType: "Close-up", cameraMovement: "Dolly Out", lens: "85mm", localImagePath: null },
+  { id: "s11", order: 11, shotType: "Tracking", cameraMovement: "Dolly In", lens: "50mm", localImagePath: null },
+  { id: "s12", order: 12, shotType: "Wide", cameraMovement: "Tilt Up", lens: "24mm", localImagePath: null },
+] as const satisfies ShotData[];
+
+type View = "write" | "board";
 
 /**
  * Director's Viewfinder — Phase 1 shell.
@@ -16,6 +38,7 @@ import { Editor } from "./components/Editor";
 function App() {
   const lenis = useLenis();
   const [focus, setFocus] = useState(false);
+  const [view, setView] = useState<View>("write");
   const [chars, setChars] = useState(0);
   const [doc, setDoc] = useState<OpenDoc | null>(null);
   const [docId, setDocId] = useState<string | null>(null);
@@ -78,12 +101,24 @@ function App() {
           <p className="mt-1 font-mono text-xs text-accent">v0.3.0</p>
         </header>
         <nav className="flex-1 overflow-y-auto p-3">
-          {["Manifesto", "Treatments", "Screenplays", "Research"].map(
-            (item, i) => (
+          {(
+            [
+              { id: "write", label: "Draft" },
+              { id: "board", label: "Storyboard" },
+              { id: "treatments", label: "Treatments" },
+              { id: "screenplays", label: "Screenplays" },
+              { id: "research", label: "Research" },
+            ] as const
+          ).map((item, i) => {
+            const isView = item.id === "write" || item.id === "board";
+            const active = item.id === view;
+            return (
               <button
-                key={item}
+                key={item.id}
+                onClick={isView ? () => setView(item.id) : undefined}
+                aria-current={active ? "page" : undefined}
                 className={`mb-1 w-full rounded px-3 py-2 text-left text-sm transition-colors duration-200 ${
-                  i === 0
+                  active
                     ? "bg-surface-highlight text-primary"
                     : "text-secondary hover:bg-surface-highlight hover:text-primary"
                 }`}
@@ -91,10 +126,10 @@ function App() {
                 <span className="mr-2 font-mono text-[10px] text-secondary">
                   {String(i + 1).padStart(2, "0")}
                 </span>
-                {item}
+                {item.label}
               </button>
-            ),
-          )}
+            );
+          })}
         </nav>
       </aside>
 
@@ -120,25 +155,29 @@ function App() {
           </div>
         </header>
 
-        {/* Measure locks to ~66ch — the constraint that makes focus feel right.
-            data-lenis-prevent: wheel events here scroll natively (spike S2). */}
-        <div className="flex-1 overflow-y-auto" data-lenis-prevent>
-          <div className="mx-auto my-16 w-full max-w-[66ch] px-6 text-lg">
-            {openError ? (
-              <p className="font-mono text-sm text-danger">
-                Failed to open document: {openError}
-              </p>
-            ) : doc ? (
-              <Editor
-                key={docId ?? "doc"}
-                ydoc={doc.ydoc}
-                onChange={setChars}
-              />
-            ) : (
-              <p className="text-secondary">Opening document…</p>
-            )}
+        {view === "write" ? (
+          /* Measure locks to ~66ch — the constraint that makes focus feel
+             right. data-lenis-prevent: wheel events here scroll natively. */
+          <div className="flex-1 overflow-y-auto" data-lenis-prevent>
+            <div className="mx-auto my-16 w-full max-w-[66ch] px-6 text-lg">
+              {openError ? (
+                <p className="font-mono text-sm text-danger">
+                  Failed to open document: {openError}
+                </p>
+              ) : doc ? (
+                <Editor
+                  key={docId ?? "doc"}
+                  ydoc={doc.ydoc}
+                  onChange={setChars}
+                />
+              ) : (
+                <p className="text-secondary">Opening document…</p>
+              )}
+            </div>
           </div>
-        </div>
+        ) : (
+          <StoryboardGrid shots={MOCK_SHOTS} />
+        )}
 
         <footer
           className="flex items-center justify-between border-t border-border px-6 py-2 font-mono text-[11px] text-secondary transition-opacity duration-[600ms]"
