@@ -1,15 +1,17 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { Collaboration } from "@tiptap/extension-collaboration";
 import { CharacterCount } from "@tiptap/extensions";
 import type * as Y from "yjs";
+import { Search } from "@/lib/searchExtension";
+import { EditorToolbar, FindReplacePanel } from "./EditorToolbar";
 
 interface EditorProps {
   /** The Y.Doc opened by crdt.ts — Collaboration binds directly to it. */
   ydoc: Y.Doc;
-  /** Fires on every edit; drives the footer character count. */
-  onChange?: (chars: number) => void;
+  /** Fires on every edit with (words, chars); drives the footer stats. */
+  onChange?: (words: number, chars: number) => void;
   /** Fires only on transactions that change the document (real typing);
    *  drives focus-mode breathing, which must dim only while typing. */
   onActivity?: () => void;
@@ -20,6 +22,9 @@ interface EditorProps {
  * no `content` prop, no local history.
  */
 export function Editor({ ydoc, onChange, onActivity }: EditorProps) {
+  const [spellcheckOn, setSpellcheckOn] = useState(true);
+  const [findOpen, setFindOpen] = useState(false);
+
   const editor = useEditor({
     extensions: [
       // undoRedo OFF — ratified: StarterKit history corrupts undo under Yjs.
@@ -28,18 +33,20 @@ export function Editor({ ydoc, onChange, onActivity }: EditorProps) {
       StarterKit.configure({ undoRedo: false }),
       Collaboration.configure({ document: ydoc }),
       CharacterCount,
+      Search,
     ],
     autofocus: "end",
     editorProps: {
       attributes: {
         class: "editor-surface",
         "aria-label": "Writing surface",
-        spellcheck: "false",
+        // Native WebView2 spellcheck (Stage 2); toggle lives in the toolbar.
+        spellcheck: "true",
       },
     },
   });
 
-  // Character count is reported from an EFFECT, never from `onUpdate`.
+  // Word/character counts are reported from an EFFECT, never from `onUpdate`.
   // With a persisted (non-empty) document, Collaboration syncs the fragment
   // during useEditor's render pass — an `onUpdate` handler would then call
   // setChars(App) while Editor is rendering, which React rejects with
@@ -47,8 +54,11 @@ export function Editor({ ydoc, onChange, onActivity }: EditorProps) {
   useEffect(() => {
     if (!editor) return;
     const report = () =>
-      onChange?.(editor.storage.characterCount.characters());
-    report(); // initial count for an already-populated document
+      onChange?.(
+        editor.storage.characterCount.words(),
+        editor.storage.characterCount.characters(),
+      );
+    report(); // initial counts for an already-populated document
     editor.on("update", report);
     return () => {
       editor.off("update", report);
@@ -56,7 +66,7 @@ export function Editor({ ydoc, onChange, onActivity }: EditorProps) {
   }, [editor, onChange]);
 
   // Typing activity for focus-mode breathing. Subscribed from an effect for
-  // the same render-phase reason as the character count above, and gated on
+  // the same render-phase reason as the counts above, and gated on
   // docChanged so selection moves / cursor placement don't count as typing.
   useEffect(() => {
     if (!editor || !onActivity) return;
@@ -69,5 +79,44 @@ export function Editor({ ydoc, onChange, onActivity }: EditorProps) {
     };
   }, [editor, onActivity]);
 
-  return <EditorContent editor={editor} />;
+  // Ctrl+F / Ctrl+H inside the editor toggles find & replace.
+  useEffect(() => {
+    if (!editor) return;
+    const dom = editor.view.dom;
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const k = e.key.toLowerCase();
+      if (k === "h" || k === "f") {
+        e.preventDefault();
+        setFindOpen((o) => !o);
+      }
+    };
+    dom.addEventListener("keydown", onKey);
+    return () => dom.removeEventListener("keydown", onKey);
+  }, [editor]);
+
+  const toggleSpellcheck = () => {
+    if (!editor) return;
+    const next = !spellcheckOn;
+    editor.view.dom.setAttribute("spellcheck", String(next));
+    setSpellcheckOn(next);
+  };
+
+  return (
+    <div>
+      <div className="sticky top-0 z-20 bg-background/95 backdrop-blur-sm">
+        <EditorToolbar
+          editor={editor}
+          spellcheckOn={spellcheckOn}
+          onToggleSpellcheck={toggleSpellcheck}
+          findOpen={findOpen}
+          onToggleFind={() => setFindOpen((o) => !o)}
+        />
+        {findOpen && editor && (
+          <FindReplacePanel editor={editor} onClose={() => setFindOpen(false)} />
+        )}
+      </div>
+      <EditorContent editor={editor} />
+    </div>
+  );
 }

@@ -67,7 +67,7 @@ function App() {
   useLenis();
   const [focus, setFocus] = useState(false);
   const [view, setView] = useState<View>("write");
-  const [chars, setChars] = useState(0);
+  const [stats, setStats] = useState({ words: 0, chars: 0 });
   const [typing, setTyping] = useState(false);
   const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [doc, setDoc] = useState<OpenDoc | null>(null);
@@ -234,7 +234,7 @@ function App() {
     docRef.current = null;
     setDoc(null);
     setDocId(null);
-    setChars(0);
+    setStats({ words: 0, chars: 0 });
     if (current) {
       await current.destroy().catch((e) => {
         console.error("[app] closing document failed:", e);
@@ -1563,7 +1563,7 @@ function App() {
                 <Editor
                   key={docId ?? "doc"}
                   ydoc={doc.ydoc}
-                  onChange={setChars}
+                  onChange={(words, chars) => setStats({ words, chars })}
                   onActivity={handleActivity}
                 />
               ) : projectId && documents.length === 0 ? (
@@ -1585,7 +1585,12 @@ function App() {
           className="flex items-center justify-between border-t border-border px-6 py-2 font-mono text-[11px] text-secondary transition-opacity duration-[600ms]"
           style={{ opacity: breathing ? 0.08 : 1 }}
         >
-          <span>{chars} chars</span>
+          <span>
+            {stats.words} words · {stats.chars} chars
+            {stats.words > 0
+              ? ` · ${Math.max(1, Math.ceil(stats.words / 200))} min read`
+              : ""}
+          </span>
           <span
             className={saveStatus === "error" ? "text-danger" : undefined}
             title={saveStatus === "error" && saveError ? saveError : undefined}

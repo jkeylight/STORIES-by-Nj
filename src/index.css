@@ -125,4 +125,16 @@
   .editor-surface h2 {
     @apply font-sans text-2xl font-semibold mt-6 mb-3;
   }
+  .editor-surface h3 {
+    @apply font-sans text-xl font-semibold mt-5 mb-2;
+  }
+  /* Find & replace highlights (searchExtension.ts decorations) */
+  .search-match {
+    background: color-mix(in srgb, var(--color-accent) 28%, transparent);
+    border-radius: 2px;
+  }
+  .search-match-current {
+    background: var(--color-accent);
+    color: var(--color-background);
+  }
 }
