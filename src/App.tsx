@@ -4,25 +4,6 @@ import { ensureSeedDocument } from "./lib/db";
 import { openDoc, type OpenDoc } from "./lib/crdt";
 import { Editor } from "./components/Editor";
 import { StoryboardGrid } from "./components/storyboard/StoryboardGrid";
-import type { ShotData } from "./lib/storyboard/constants";
-
-// Mock shots for the grid cut — DB-fed shots are the next vector
-// (BRIDGE TAURI SQL). Values are drawn from the DB CHECK-constraint enums
-// so mock and persisted rows stay 1:1.
-const MOCK_SHOTS: ShotData[] = [
-  { id: "s1", order: 1, shotType: "Wide", cameraMovement: "Static", lens: "24mm", localImagePath: null },
-  { id: "s2", order: 2, shotType: "Medium", cameraMovement: "Dolly In", lens: "50mm", localImagePath: null },
-  { id: "s3", order: 3, shotType: "Close-up", cameraMovement: "Handheld", lens: "85mm", localImagePath: null },
-  { id: "s4", order: 4, shotType: "OTS", cameraMovement: "Pan Right", lens: "50mm", localImagePath: null },
-  { id: "s5", order: 5, shotType: "Two Shot", cameraMovement: "Static", lens: "35mm", localImagePath: null },
-  { id: "s6", order: 6, shotType: "Insert", cameraMovement: "Tilt Down", lens: "100mm", localImagePath: null },
-  { id: "s7", order: 7, shotType: "Extreme Close-up", cameraMovement: "Static", lens: "100mm", localImagePath: null },
-  { id: "s8", order: 8, shotType: "Wide", cameraMovement: "Crane", lens: "24mm", localImagePath: null },
-  { id: "s9", order: 9, shotType: "Medium", cameraMovement: "Steadicam", lens: "35mm", localImagePath: null },
-  { id: "s10", order: 10, shotType: "Close-up", cameraMovement: "Dolly Out", lens: "85mm", localImagePath: null },
-  { id: "s11", order: 11, shotType: "Tracking", cameraMovement: "Dolly In", lens: "50mm", localImagePath: null },
-  { id: "s12", order: 12, shotType: "Wide", cameraMovement: "Tilt Up", lens: "24mm", localImagePath: null },
-] as const satisfies ShotData[];
 
 type View = "write" | "board";
 
@@ -42,6 +23,7 @@ function App() {
   const [chars, setChars] = useState(0);
   const [doc, setDoc] = useState<OpenDoc | null>(null);
   const [docId, setDocId] = useState<string | null>(null);
+  const [sceneId, setSceneId] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
 
   // Esc exits focus mode; edge-hover re-enters
@@ -67,6 +49,7 @@ function App() {
           return;
         }
         setDocId(seed.documentId);
+        setSceneId(seed.sceneId);
         setDoc(opened);
       } catch (e) {
         console.error("[app] failed to open document:", e);
@@ -175,8 +158,10 @@ function App() {
               )}
             </div>
           </div>
+        ) : sceneId ? (
+          <StoryboardGrid sceneId={sceneId} />
         ) : (
-          <StoryboardGrid shots={MOCK_SHOTS} />
+          <p className="p-6 text-secondary">Opening sequence…</p>
         )}
 
         <footer
