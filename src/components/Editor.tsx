@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { Collaboration } from "@tiptap/extension-collaboration";
 import { CharacterCount } from "@tiptap/extensions";
 import type * as Y from "yjs";
 import { Search } from "@/lib/searchExtension";
+import { docJsonToMarkdown } from "@/lib/markdown";
 import { EditorToolbar, FindReplacePanel } from "./EditorToolbar";
 
 /** One heading in the document outline (sidebar navigation). */
@@ -27,13 +28,19 @@ interface EditorProps {
   onOutline?: (items: OutlineItem[]) => void;
   /** Receives a jump-to-position function for outline clicks (null on unmount). */
   onRegisterJump?: (fn: ((pos: number) => void) | null) => void;
+  /** HTML to load into this editor once on mount (file import, Stage 2 slice 2b). */
+  importHtml?: string | null;
+  /** Fires after importHtml has been applied (App clears its pending state). */
+  onImported?: () => void;
+  /** Toolbar Export button hands App the document converted to Markdown. */
+  onExportMarkdown?: (markdown: string) => void;
 }
 
 /**
  * The writing surface. The Yjs fragment is the single source of truth —
  * no `content` prop, no local history.
  */
-export function Editor({ ydoc, onChange, onActivity, onOutline, onRegisterJump }: EditorProps) {
+export function Editor({ ydoc, onChange, onActivity, onOutline, onRegisterJump, importHtml, onImported, onExportMarkdown }: EditorProps) {
   const [spellcheckOn, setSpellcheckOn] = useState(true);
   const [findOpen, setFindOpen] = useState(false);
 
@@ -133,6 +140,18 @@ export function Editor({ ydoc, onChange, onActivity, onOutline, onRegisterJump }
     return () => onRegisterJump(null);
   }, [editor, onRegisterJump]);
 
+  // File import: load converted HTML once when this editor mounts for a
+  // freshly created document. setContent on the Collaboration editor syncs
+  // into the Yjs fragment like typing does, so it persists via the CRDT layer.
+  const appliedImportRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!editor || !importHtml) return;
+    if (appliedImportRef.current === importHtml) return;
+    appliedImportRef.current = importHtml;
+    editor.commands.setContent(importHtml);
+    onImported?.();
+  }, [editor, importHtml, onImported]);
+
   // Ctrl+F / Ctrl+H inside the editor toggles find & replace.
   useEffect(() => {
     if (!editor) return;
@@ -165,6 +184,11 @@ export function Editor({ ydoc, onChange, onActivity, onOutline, onRegisterJump }
           onToggleSpellcheck={toggleSpellcheck}
           findOpen={findOpen}
           onToggleFind={() => setFindOpen((o) => !o)}
+          onExport={
+            editor && onExportMarkdown
+              ? () => onExportMarkdown(docJsonToMarkdown(editor.getJSON()))
+              : undefined
+          }
         />
         {findOpen && editor && (
           <FindReplacePanel editor={editor} onClose={() => setFindOpen(false)} />

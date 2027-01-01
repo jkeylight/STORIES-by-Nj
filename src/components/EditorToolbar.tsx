@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   Code,
+  Download,
   Heading1,
   Heading2,
   Heading3,
@@ -35,6 +36,8 @@ interface EditorToolbarProps {
   onToggleSpellcheck: () => void;
   findOpen: boolean;
   onToggleFind: () => void;
+  /** When provided, an Export-as-Markdown button is shown. */
+  onExport?: () => void;
 }
 
 const btnBase =
@@ -82,6 +85,7 @@ export function EditorToolbar({
   onToggleSpellcheck,
   findOpen,
   onToggleFind,
+  onExport,
 }: EditorToolbarProps) {
   // Re-render on every editor transaction so isActive/can() stay current.
   const [, setTick] = useState(0);
@@ -228,6 +232,19 @@ export function EditorToolbar({
       >
         <Search className={iconCls} />
       </ToolbarButton>
+
+      {onExport && (
+        <>
+          <Divider />
+          <ToolbarButton
+            title="Export document as Markdown (.md)"
+            disabled={editor.storage.characterCount.words() === 0}
+            onClick={onExport}
+          >
+            <Download className={iconCls} />
+          </ToolbarButton>
+        </>
+      )}
     </div>
   );
 }

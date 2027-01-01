@@ -15,11 +15,14 @@
     "fs:allow-mkdir",
     "fs:allow-read-dir",
     "fs:allow-remove",
+    "fs:allow-write-text-file",
     {
       "identifier": "fs:scope",
       "allow": [
         { "path": "$APPDATA/backups" },
-        { "path": "$APPDATA/backups/**" }
+        { "path": "$APPDATA/backups/**" },
+        { "path": "$APPDATA/exports" },
+        { "path": "$APPDATA/exports/**" }
       ]
     }
   ]

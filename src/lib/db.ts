@@ -15,8 +15,8 @@
 //   than JSON-array text) — same reader, since fromParam() accepts both.
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import Database from "@tauri-apps/plugin-sql";
-import { mkdir, readDir, remove } from "@tauri-apps/plugin-fs";
-import { appDataDir, join } from "@tauri-apps/api/path";
+import { mkdir, readDir, remove, writeTextFile } from "@tauri-apps/plugin-fs";
+import { appDataDir, join, BaseDirectory } from "@tauri-apps/api/path";
 import * as Y from "yjs";
 
 let dbPromise: Promise<Database> | null = null;
@@ -1095,4 +1095,29 @@ export async function searchDocuments(
     }
   }
   return results;
+}
+
+// ── Document export (Stage 2 slice 2b) ────────────────────────────────────
+// Exports land in `<appData>/exports/` — same scoped-folder pattern as
+// backups (see capabilities fs:scope). Returns the absolute folder path so
+// the UI can offer to open it.
+
+/** Absolute path of the exports folder (created on demand by writes). */
+export async function exportsDir(): Promise<string> {
+  return join(await appDataDir(), "exports");
+}
+
+/** Write a text file into the exports folder; returns its absolute path. */
+export async function writeExportFile(
+  fileName: string,
+  content: string,
+): Promise<string> {
+  if (!isTauri()) {
+    throw new Error("Export only works inside the desktop app, not a browser.");
+  }
+  await mkdir("exports", { baseDir: BaseDirectory.AppData, recursive: true });
+  await writeTextFile(`exports/${fileName}`, content, {
+    baseDir: BaseDirectory.AppData,
+  });
+  return join(await exportsDir(), fileName);
 }

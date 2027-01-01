@@ -11,6 +11,7 @@ import {
   ensureAutoBackup,
   ensureSceneForProject,
   ensureSeedDocument,
+  exportsDir,
   listBackups,
   listDeletedDocuments,
   listDeletedProjects,
@@ -33,14 +34,17 @@ import {
   touchProject,
   trashDocument,
   trashProject,
+  writeExportFile,
   type BackupInfo,
   type DocumentInfo,
   type DocumentType,
   type ProjectInfo,
 } from "./lib/db";
+import { markdownToHtml, safeFileName, textToHtml } from "./lib/markdown";
+import { openPath } from "@tauri-apps/plugin-opener";
 import { openDoc, type OpenDoc, type SaveStatus } from "./lib/crdt";
 import { Editor, type OutlineItem } from "./components/Editor";
-import { SlidersHorizontal } from "lucide-react";
+import { SlidersHorizontal, Upload } from "lucide-react";
 import { StoryboardGrid } from "./components/storyboard/StoryboardGrid";
 
 type View = "write" | "board";
@@ -166,6 +170,14 @@ function App() {
     DocumentInfo[] | null
   >(null);
   const [docSearching, setDocSearching] = useState(false);
+  // Stage 2 slice 2b: import/export
+  const [pendingImport, setPendingImport] = useState<{
+    docId: string;
+    html: string;
+  } | null>(null);
+  const [exportMsg, setExportMsg] = useState<string | null>(null);
+  const [lastExportPath, setLastExportPath] = useState<string | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const currentProject = projects.find((p) => p.id === projectId) ?? null;
   const currentDocument = documents.find((d) => d.id === docId) ?? null;
@@ -429,6 +441,63 @@ function App() {
       setManageBusy(false);
     }
   }, [projectId, switchAwayFromRemovedProject]);
+
+  // Stage 2 slice 2b: export current document as Markdown (toolbar button
+  // converts the editor content; here we only persist it), and import a
+  // .md/.txt file as a brand-new document.
+  const handleExportMarkdown = useCallback(
+    async (markdown: string) => {
+      if (!isTauri()) {
+        setExportMsg("Export only works inside the desktop app, not a browser.");
+        return;
+      }
+      const fileName = `${safeFileName(currentDocument?.title ?? "document")}.md`;
+      try {
+        const path = await writeExportFile(fileName, markdown);
+        setLastExportPath(path);
+        setExportMsg(`Exported: ${fileName}`);
+      } catch (e) {
+        console.error("[app] export failed:", e);
+        setExportMsg(`Export failed: ${String(e)}`);
+      }
+    },
+    [currentDocument],
+  );
+
+  const handleOpenExportsFolder = useCallback(async () => {
+    if (!isTauri()) return;
+    try {
+      await openPath(await exportsDir());
+    } catch (e) {
+      console.error("[app] opening exports folder failed:", e);
+      setExportMsg(`Could not open folder: ${String(e)}`);
+    }
+  }, []);
+
+  const handleImported = useCallback(() => setPendingImport(null), []);
+
+  const handleImportFile = useCallback(
+    async (file: File) => {
+      if (!projectId) return;
+      try {
+        const text = await file.text();
+        const isMd = /\.(md|markdown)$/i.test(file.name);
+        const html = isMd ? markdownToHtml(text) : textToHtml(text);
+        const title =
+          file.name.replace(/\.(md|markdown|txt)$/i, "").trim() || "Imported";
+        const id = await createDocument(projectId, title, "prose", "");
+        setPendingImport({ docId: id, html });
+        setExportMsg(`Imported: ${file.name}`);
+        setLastExportPath(null);
+        await refreshDocuments(projectId);
+        await openDocumentById(id);
+      } catch (e) {
+        console.error("[app] import failed:", e);
+        setExportMsg(`Import failed: ${String(e)}`);
+      }
+    },
+    [projectId, refreshDocuments, openDocumentById],
+  );
 
   const handleCreateDocument = useCallback(async () => {
     if (!projectId) return;
@@ -1511,6 +1580,28 @@ function App() {
               {backupMsg}
             </p>
           )}
+          {exportMsg && (
+            <div className="mt-2">
+              <p
+                role="status"
+                className={`font-mono text-[10px] leading-relaxed ${
+                  exportMsg.includes("failed") || exportMsg.includes("Could not")
+                    ? "text-danger"
+                    : "text-secondary"
+                }`}
+              >
+                {exportMsg}
+              </p>
+              {lastExportPath && (
+                <button
+                  onClick={() => void handleOpenExportsFolder()}
+                  className={`focus-ring mt-1 ${smallAction}`}
+                >
+                  Open exports folder
+                </button>
+              )}
+            </div>
+          )}
           {backups.length > 0 && (
             <div className="mt-3">
               <p className="mb-1 text-[10px] tracking-[0.18em] text-secondary uppercase">
@@ -1612,6 +1703,28 @@ function App() {
                 Retry save
               </button>
             )}
+            <button
+              onClick={() => importInputRef.current?.click()}
+              disabled={!projectId}
+              title="Import a Markdown (.md) or text (.txt) file as a new document"
+              className="focus-ring flex items-center gap-1.5 rounded border border-border px-3 py-1.5 text-xs text-secondary transition-colors duration-200 hover:border-accent/50 hover:text-accent disabled:opacity-40"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Import
+            </button>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".md,.markdown,.txt,text/markdown,text/plain"
+              className="hidden"
+              aria-hidden="true"
+              tabIndex={-1}
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = "";
+                if (f) void handleImportFile(f);
+              }}
+            />
             <div className="relative">
               <button
                 onClick={() => setSettingsOpen((o) => !o)}
@@ -1725,6 +1838,11 @@ function App() {
                   onActivity={handleActivity}
                   onOutline={handleOutline}
                   onRegisterJump={handleRegisterJump}
+                  importHtml={
+                    pendingImport?.docId === docId ? pendingImport.html : null
+                  }
+                  onImported={handleImported}
+                  onExportMarkdown={(md) => void handleExportMarkdown(md)}
                 />
               ) : projectId && documents.length === 0 ? (
                 <p className="text-secondary">
