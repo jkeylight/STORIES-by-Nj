@@ -193,8 +193,11 @@ function App() {
         }
         try {
           await getCurrentWindow().destroy();
-        } catch {
-          // Window already gone — nothing left to do.
+        } catch (e) {
+          // Never swallow this silently again (it hid the missing
+          // core:window:allow-destroy permission): if destroy fails the
+          // window stays open and the user must see why in devtools/log.
+          console.error("[app] closing window after flush failed:", e);
         }
       })
       .then((fn) => {

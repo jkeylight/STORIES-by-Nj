@@ -337,7 +337,11 @@ export async function listBackups(): Promise<BackupInfo[]> {
     const entries = await readDir(dir);
     const backups: BackupInfo[] = [];
     for (const entry of entries) {
-      if (entry.name && entry.name.endsWith(".db")) {
+      // Managed backups only: app-generated timestamped filenames. Other
+      // .db files parked here by hand (e.g. stories-before-restore.db)
+      // are neither listed nor counted toward retention — restore those
+      // with the manual file-swap procedure in BUILD-AND-HOW-TO.md.
+      if (entry.name && backupTime(entry.name)) {
         backups.push({
           name: entry.name,
           path: await join(dir, entry.name),
