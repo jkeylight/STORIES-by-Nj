@@ -2,7 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useLenis } from "./lib/lenis";
-import { createBackup, ensureSeedDocument } from "./lib/db";
+import {
+  createBackup,
+  ensureAutoBackup,
+  ensureSeedDocument,
+  listBackups,
+  pruneBackups,
+  stageRestore,
+  type BackupInfo,
+} from "./lib/db";
 import { openDoc, type OpenDoc, type SaveStatus } from "./lib/crdt";
 import { Editor } from "./components/Editor";
 import { StoryboardGrid } from "./components/storyboard/StoryboardGrid";
@@ -45,6 +53,9 @@ function App() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [backupMsg, setBackupMsg] = useState<string | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
+  const [backups, setBackups] = useState<BackupInfo[]>([]);
+  const [restoreName, setRestoreName] = useState<string | null>(null);
+  const [restoreBusy, setRestoreBusy] = useState(false);
 
   // Status callbacks arrive from Yjs update events / flush timers, which can
   // fire while Editor syncs during a render pass (the session-(b) bug).
@@ -65,8 +76,16 @@ function App() {
     });
   }, []);
 
-  // Manual whole-database backup (TTD §3.3). Automatic scheduling and the
-  // in-app restore flow (needs an app-restart swap) are tracked in CDD.
+  const refreshBackups = useCallback(async () => {
+    if (!isTauri()) return;
+    try {
+      setBackups(await listBackups());
+    } catch (e) {
+      console.error("[app] listing backups failed:", e);
+    }
+  }, []);
+
+  // Manual whole-database backup (TTD §3.3).
   const handleBackup = useCallback(async () => {
     if (!isTauri()) {
       setBackupMsg("Backups only work inside the desktop app, not a browser.");
@@ -76,14 +95,59 @@ function App() {
     setBackupMsg(null);
     try {
       const backup = await createBackup();
+      await pruneBackups();
       setBackupMsg(`Backup created: ${backup.name}`);
+      await refreshBackups();
     } catch (e) {
       console.error("[app] backup failed:", e);
       setBackupMsg(`Backup failed: ${String(e)}`);
     } finally {
       setBackupBusy(false);
     }
-  }, []);
+  }, [refreshBackups]);
+
+  // Restore: safety-backup the current database first, then stage the
+  // chosen backup (Rust swaps it in on next launch, clearing wal/shm).
+  const handleRestore = useCallback(
+    async (name: string) => {
+      setRestoreBusy(true);
+      setBackupMsg(null);
+      try {
+        const safety = await createBackup();
+        await stageRestore(name);
+        setBackupMsg(
+          `Restore ready (${name}). Safety backup: ${safety.name}. ` +
+            "Close the app and reopen it to finish.",
+        );
+        setRestoreName(null);
+        await refreshBackups();
+      } catch (e) {
+        console.error("[app] restore staging failed:", e);
+        setBackupMsg(`Restore failed: ${String(e)}`);
+      } finally {
+        setRestoreBusy(false);
+      }
+    },
+    [refreshBackups],
+  );
+
+  // On launch: refresh the backup list, and take an automatic backup if
+  // the newest one is older than the interval (no-op otherwise).
+  useEffect(() => {
+    if (!isTauri()) return;
+    void refreshBackups();
+    void ensureAutoBackup()
+      .then(async (created) => {
+        if (created) {
+          setBackupMsg(`Automatic backup created: ${created.name}`);
+          await refreshBackups();
+        }
+      })
+      .catch((e) => {
+        console.error("[app] automatic backup failed:", e);
+        setBackupMsg(`Automatic backup failed: ${String(e)}`);
+      });
+  }, [refreshBackups]);
 
   // Focus-mode breathing dims only while typing, undims after a short idle.
   const handleActivity = useCallback(() => {
@@ -247,13 +311,71 @@ function App() {
             <p
               role="status"
               className={`mt-2 font-mono text-[10px] leading-relaxed ${
-                backupMsg.startsWith("Backup failed")
+                backupMsg.includes("failed")
                   ? "text-danger"
                   : "text-secondary"
               }`}
             >
               {backupMsg}
             </p>
+          )}
+          {backups.length > 0 && (
+            <div className="mt-3">
+              <p className="mb-1 text-[10px] tracking-[0.18em] text-secondary uppercase">
+                Backups
+              </p>
+              <div className="max-h-40 space-y-1 overflow-y-auto" data-lenis-prevent>
+                {backups.map((backup) =>
+                  restoreName === backup.name ? (
+                    <div
+                      key={backup.name}
+                      className="rounded border border-accent/40 bg-surface-highlight/60 p-2"
+                    >
+                      <p className="text-[11px] text-primary">
+                        Restore this backup? The app will need a restart to
+                        finish. A safety backup of the current database is
+                        made first.
+                      </p>
+                      <div className="mt-2 flex gap-2">
+                        <button
+                          onClick={() => void handleRestore(backup.name)}
+                          disabled={restoreBusy}
+                          className="focus-ring rounded border border-accent/50 px-2 py-1 font-mono text-[10px] text-accent transition-colors duration-200 hover:bg-accent/10 disabled:opacity-40"
+                        >
+                          {restoreBusy ? "Staging…" : "Confirm restore"}
+                        </button>
+                        <button
+                          onClick={() => setRestoreName(null)}
+                          disabled={restoreBusy}
+                          className="focus-ring rounded border border-border px-2 py-1 font-mono text-[10px] text-secondary transition-colors duration-200 hover:text-primary disabled:opacity-40"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      key={backup.name}
+                      className="flex items-center justify-between gap-2 rounded px-1 py-0.5"
+                    >
+                      <span
+                        className="truncate font-mono text-[10px] text-secondary"
+                        title={backup.name}
+                      >
+                        {backup.name}
+                      </span>
+                      <button
+                        onClick={() => setRestoreName(backup.name)}
+                        disabled={restoreBusy}
+                        className="focus-ring shrink-0 rounded border border-border px-2 py-0.5 font-mono text-[10px] text-secondary transition-colors duration-200 hover:border-accent/50 hover:text-accent disabled:opacity-40"
+                      >
+                        Restore
+                      </button>
+                    </div>
+                  ),
+                )}
+              </div>
+            </div>
           )}
         </div>
       </aside>

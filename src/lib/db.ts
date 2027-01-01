@@ -13,9 +13,9 @@
 //   Zero base64 (project rule). Future size lever if profiling ever demands
 //   it: write via hex literal `X'…'` for native BLOB storage (2x smaller
 //   than JSON-array text) — same reader, since fromParam() accepts both.
-import { isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import Database from "@tauri-apps/plugin-sql";
-import { mkdir, readDir } from "@tauri-apps/plugin-fs";
+import { mkdir, readDir, remove } from "@tauri-apps/plugin-fs";
 import { appDataDir, join } from "@tauri-apps/api/path";
 
 let dbPromise: Promise<Database> | null = null;
@@ -348,6 +348,77 @@ export async function listBackups(): Promise<BackupInfo[]> {
   } catch {
     return [];
   }
+}
+
+/** Deletes all but the newest `keep` backups (best effort per file). */
+export async function pruneBackups(keep = 7): Promise<void> {
+  const backups = await listBackups(); // newest first
+  for (const stale of backups.slice(keep)) {
+    try {
+      await remove(stale.path);
+    } catch (e) {
+      console.error("[db] failed to prune old backup:", stale.name, e);
+    }
+  }
+}
+
+/** Timestamp encoded in a backup filename (`stories-<ISO-flattened>.db`). */
+function backupTime(name: string): Date | null {
+  const m = name.match(
+    /^stories-(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z\.db$/,
+  );
+  if (!m) return null;
+  const date = new Date(`${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+/** Automatic backups are taken at most once per this interval. */
+export const AUTO_BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const BACKUP_RETENTION = 7;
+
+let autoBackupPromise: Promise<BackupInfo | null> | null = null;
+
+/**
+ * Creates a backup if none exists within the last interval (or none at
+ * all), then prunes down to the retention count. Singleton promise:
+ * React StrictMode double-mounts must not create two backups (the second
+ * VACUUM INTO would collide on the timestamped filename). Returns the
+ * created backup, or null when a recent one already existed.
+ */
+export function ensureAutoBackup(): Promise<BackupInfo | null> {
+  if (!autoBackupPromise) {
+    autoBackupPromise = doAutoBackup().catch((e) => {
+      autoBackupPromise = null; // allow a later retry after a real failure
+      throw e;
+    });
+  }
+  return autoBackupPromise;
+}
+
+async function doAutoBackup(): Promise<BackupInfo | null> {
+  const backups = await listBackups();
+  const newest = backups[0] ? backupTime(backups[0].name) : null;
+  if (newest && Date.now() - newest.getTime() < AUTO_BACKUP_INTERVAL_MS) {
+    return null;
+  }
+  const created = await createBackup();
+  await pruneBackups(BACKUP_RETENTION);
+  return created;
+}
+
+/**
+ * Stages a backup for restore on next launch (Rust `stage_restore`
+ * command): copies `$APPDATA/backups/<name>` to `stories.db.restore`.
+ * The swap itself happens in Rust before the SQL pool opens on the next
+ * start — callers must tell the user to close and reopen the app.
+ */
+export async function stageRestore(backupName: string): Promise<void> {
+  if (!isTauri()) {
+    throw new Error(
+      "Restore only works inside the Stories by Nj desktop app, not in a web browser.",
+    );
+  }
+  await invoke("stage_restore", { backupName });
 }
 
 /** SQLite integrity check — 'ok' on a healthy database. */
