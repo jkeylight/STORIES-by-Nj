@@ -55,6 +55,9 @@ const NOW = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 export interface SeedDoc {
   projectId: string;
   documentId: string;
+  /** The storyboard's data root (migration 0002). Seeded with the project so
+   *  the grid always has a scene to hang shots off — no router needed yet. */
+  sceneId: string;
 }
 
 let seedPromise: Promise<SeedDoc> | null = null;
@@ -97,17 +100,35 @@ async function doSeed(): Promise<SeedDoc> {
     "SELECT id FROM documents WHERE project_id = ? AND type = 'prose' ORDER BY sort_order LIMIT 1",
     [projectId],
   );
+  let documentId: string;
   if (docs.length > 0) {
-    return { projectId, documentId: docs[0].id };
+    documentId = docs[0].id;
+  } else {
+    documentId = uuid();
+    await db.execute(
+      `INSERT INTO documents (id, project_id, title, type, sort_order)
+       VALUES (?, ?, 'Draft', 'prose', 0)`,
+      [documentId, projectId],
+    );
   }
 
-  const documentId = uuid();
-  await db.execute(
-    `INSERT INTO documents (id, project_id, title, type, sort_order)
-     VALUES (?, ?, 'Draft', 'prose', 0)`,
-    [documentId, projectId],
+  const scenes = await db.select<{ id: string }[]>(
+    "SELECT id FROM scenes WHERE project_id = ? ORDER BY sort_order, scene_number LIMIT 1",
+    [projectId],
   );
-  return { projectId, documentId };
+  let sceneId: string;
+  if (scenes.length > 0) {
+    sceneId = scenes[0].id;
+  } else {
+    sceneId = uuid();
+    await db.execute(
+      `INSERT INTO scenes (id, project_id, scene_number, title, sort_order)
+       VALUES (?, ?, 1, 'Sequence 01', 0)`,
+      [sceneId, projectId],
+    );
+  }
+
+  return { projectId, documentId, sceneId };
 }
 
 // ── CRDT persistence ────────────────────────────────────────────────────────

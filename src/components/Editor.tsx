@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { Collaboration } from "@tiptap/extension-collaboration";
@@ -33,10 +34,23 @@ export function Editor({ ydoc, onChange }: EditorProps) {
         spellcheck: "false",
       },
     },
-    onUpdate: ({ editor }) => {
-      onChange?.(editor.storage.characterCount.characters());
-    },
   });
+
+  // Character count is reported from an EFFECT, never from `onUpdate`.
+  // With a persisted (non-empty) document, Collaboration syncs the fragment
+  // during useEditor's render pass — an `onUpdate` handler would then call
+  // setChars(App) while Editor is rendering, which React rejects with
+  // "Cannot update a component while rendering a different component".
+  useEffect(() => {
+    if (!editor) return;
+    const report = () =>
+      onChange?.(editor.storage.characterCount.characters());
+    report(); // initial count for an already-populated document
+    editor.on("update", report);
+    return () => {
+      editor.off("update", report);
+    };
+  }, [editor, onChange]);
 
   return <EditorContent editor={editor} />;
 }
