@@ -17,6 +17,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import Database from "@tauri-apps/plugin-sql";
 import { mkdir, readDir, remove } from "@tauri-apps/plugin-fs";
 import { appDataDir, join } from "@tauri-apps/api/path";
+import * as Y from "yjs";
 
 let dbPromise: Promise<Database> | null = null;
 
@@ -476,6 +477,8 @@ export interface DocumentInfo {
   title: string;
   type: DocumentType;
   sortOrder: number;
+  /** User folder label ('' = ungrouped), migration 0004. */
+  folder: string;
   archivedAt: string | null;
   updatedAt: string;
 }
@@ -495,6 +498,7 @@ interface DocumentRow {
   title: string;
   type: DocumentType;
   sort_order: number;
+  folder: string;
   archived_at: string | null;
   updated_at: string;
 }
@@ -514,6 +518,7 @@ const toDocument = (r: DocumentRow): DocumentInfo => ({
   title: r.title,
   type: r.type,
   sortOrder: r.sort_order,
+  folder: r.folder ?? "",
   archivedAt: r.archived_at,
   updatedAt: r.updated_at,
 });
@@ -597,7 +602,7 @@ export async function listDocuments(
 ): Promise<DocumentInfo[]> {
   const db = await getDb();
   const rows = await db.select<DocumentRow[]>(
-    `SELECT id, project_id, title, type, sort_order, archived_at, updated_at
+    `SELECT id, project_id, title, type, sort_order, folder, archived_at, updated_at
      FROM documents
      WHERE project_id = ? AND deleted_at IS NULL
      ORDER BY sort_order ASC, created_at ASC`,
@@ -610,14 +615,15 @@ export async function createDocument(
   projectId: string,
   title: string,
   type: DocumentType,
+  folder = "",
 ): Promise<string> {
   const db = await getDb();
   const id = uuid();
   await db.execute(
-    `INSERT INTO documents (id, project_id, title, type, sort_order)
-     SELECT ?, ?, ?, ?, COALESCE(MAX(sort_order), 0) + 1
+    `INSERT INTO documents (id, project_id, title, type, sort_order, folder)
+     SELECT ?, ?, ?, ?, COALESCE(MAX(sort_order), 0) + 1, ?
      FROM documents WHERE project_id = ?`,
-    [id, projectId, title, type, projectId],
+    [id, projectId, title, type, folder.trim(), projectId],
   );
   return id;
 }
@@ -662,7 +668,7 @@ export async function duplicateDocument(
 ): Promise<string> {
   const db = await getDb();
   const rows = await db.select<DocumentRow[]>(
-    `SELECT id, project_id, title, type, sort_order, archived_at, updated_at
+    `SELECT id, project_id, title, type, sort_order, folder, archived_at, updated_at
      FROM documents WHERE id = ?`,
     [documentId],
   );
@@ -675,14 +681,15 @@ export async function duplicateDocument(
     [source.project_id],
   );
   await db.execute(
-    `INSERT INTO documents (id, project_id, parent_id, title, type, sort_order)
-     VALUES (?, ?, NULL, ?, ?, ?)`,
+    `INSERT INTO documents (id, project_id, parent_id, title, type, sort_order, folder)
+     VALUES (?, ?, NULL, ?, ?, ?, ?)`,
     [
       newId,
       source.project_id,
       `${source.title} (copy)`,
       source.type,
       Number(maxRows[0]?.max_sort ?? 0) + 1,
+      source.folder ?? "",
     ],
   );
   await db.execute(
@@ -754,4 +761,338 @@ export async function ensureSceneForProject(
     [id, projectId, sceneNumber, sceneNumber],
   );
   return id;
+}
+
+// ── Stage 1 slice 2: descriptions, folders, trash, duplicate project, search
+
+export async function setProjectDescription(
+  projectId: string,
+  description: string,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `UPDATE projects SET description = ?, updated_at = ${NOW} WHERE id = ?`,
+    [description, projectId],
+  );
+}
+
+export async function setDocumentFolder(
+  documentId: string,
+  folder: string,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `UPDATE documents SET folder = ?, updated_at = ${NOW} WHERE id = ?`,
+    [folder.trim(), documentId],
+  );
+}
+
+/** Trashed (soft-deleted) documents of a project, most recently trashed first. */
+export async function listDeletedDocuments(
+  projectId: string,
+): Promise<DocumentInfo[]> {
+  const db = await getDb();
+  const rows = await db.select<DocumentRow[]>(
+    `SELECT id, project_id, title, type, sort_order, folder, archived_at, updated_at
+     FROM documents
+     WHERE project_id = ? AND deleted_at IS NOT NULL
+     ORDER BY updated_at DESC`,
+    [projectId],
+  );
+  return rows.map(toDocument);
+}
+
+export async function restoreDocument(documentId: string): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `UPDATE documents SET deleted_at = NULL, updated_at = ${NOW} WHERE id = ?`,
+    [documentId],
+  );
+}
+
+/**
+ * Permanently deletes a document and all of its CRDT data. Child rows are
+ * removed explicitly (ledger order: updates/state/snapshots → unlink
+ * scenes → document) rather than relying on FK cascade, which plugin-sql
+ * connections do not guarantee (PRAGMA foreign_keys is migration-local).
+ */
+export async function permanentDeleteDocument(
+  documentId: string,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute("DELETE FROM doc_updates WHERE document_id = ?", [
+    documentId,
+  ]);
+  await db.execute("DELETE FROM doc_state WHERE document_id = ?", [
+    documentId,
+  ]);
+  await db.execute("DELETE FROM snapshots WHERE document_id = ?", [
+    documentId,
+  ]);
+  await db.execute(
+    "UPDATE scenes SET document_id = NULL WHERE document_id = ?",
+    [documentId],
+  );
+  await db.execute("DELETE FROM documents WHERE id = ?", [documentId]);
+}
+
+/** Trashed (soft-deleted) projects, most recently trashed first. */
+export async function listDeletedProjects(): Promise<ProjectInfo[]> {
+  const db = await getDb();
+  const rows = await db.select<ProjectRow[]>(
+    `SELECT id, name, description, archived_at, last_opened_at, updated_at
+     FROM projects
+     WHERE deleted_at IS NOT NULL
+     ORDER BY updated_at DESC`,
+  );
+  return rows.map(toProject);
+}
+
+/**
+ * Permanently deletes a project and everything under it, in ledger order
+ * (shots → scenes → per-document CRDT rows → documents → project).
+ * Asset files on disk are NOT deleted: copies may reference the same
+ * relative paths, and the files themselves stay valid for any project
+ * still pointing at them.
+ */
+export async function permanentDeleteProject(
+  projectId: string,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    "DELETE FROM shots WHERE scene_id IN (SELECT id FROM scenes WHERE project_id = ?)",
+    [projectId],
+  );
+  await db.execute("DELETE FROM scenes WHERE project_id = ?", [projectId]);
+  await db.execute(
+    "DELETE FROM doc_updates WHERE document_id IN (SELECT id FROM documents WHERE project_id = ?)",
+    [projectId],
+  );
+  await db.execute(
+    "DELETE FROM doc_state WHERE document_id IN (SELECT id FROM documents WHERE project_id = ?)",
+    [projectId],
+  );
+  await db.execute(
+    "DELETE FROM snapshots WHERE document_id IN (SELECT id FROM documents WHERE project_id = ?)",
+    [projectId],
+  );
+  await db.execute("DELETE FROM documents WHERE project_id = ?", [projectId]);
+  await db.execute("DELETE FROM projects WHERE id = ?", [projectId]);
+}
+
+/**
+ * Deep-copies a project: documents (with CRDT state + full update logs,
+ * copied SQL-side), scenes (re-linked to the *copied* documents), and
+ * shots. Shot image paths are shared with the original (same relative
+ * files) — copies deliberately do not duplicate multi-megabyte assets.
+ * Soft-deleted documents are not copied; archived ones are.
+ */
+export async function duplicateProject(
+  sourceProjectId: string,
+): Promise<string> {
+  const db = await getDb();
+  const prow = await db.select<
+    {
+      name: string;
+      aspect_ratio: string;
+      settings: string;
+      description: string;
+    }[]
+  >(
+    "SELECT name, aspect_ratio, settings, description FROM projects WHERE id = ?",
+    [sourceProjectId],
+  );
+  const source = prow[0];
+  if (!source) {
+    throw new Error(`duplicateProject: not found ${sourceProjectId}`);
+  }
+
+  const newProjectId = uuid();
+  await db.execute(
+    `INSERT INTO projects (id, name, aspect_ratio, settings, description)
+     VALUES (?, ?, ?, ?, ?)`,
+    [
+      newProjectId,
+      `${source.name} (copy)`,
+      source.aspect_ratio,
+      source.settings,
+      source.description ?? "",
+    ],
+  );
+
+  // Documents first (scenes link to them), remembering old → new ids.
+  const docRows = await db.select<DocumentRow[]>(
+    `SELECT id, project_id, title, type, sort_order, folder, archived_at, updated_at
+     FROM documents
+     WHERE project_id = ? AND deleted_at IS NULL
+     ORDER BY sort_order ASC, created_at ASC`,
+    [sourceProjectId],
+  );
+  const docIdMap = new Map<string, string>();
+  for (const doc of docRows) {
+    const newDocId = uuid();
+    docIdMap.set(doc.id, newDocId);
+    await db.execute(
+      `INSERT INTO documents (id, project_id, parent_id, title, type, sort_order, folder, archived_at)
+       VALUES (?, ?, NULL, ?, ?, ?, ?, ?)`,
+      [
+        newDocId,
+        newProjectId,
+        doc.title,
+        doc.type,
+        doc.sort_order,
+        doc.folder ?? "",
+        doc.archived_at,
+      ],
+    );
+    await db.execute(
+      `INSERT INTO doc_state (document_id, state, state_vector)
+       SELECT ?, state, state_vector FROM doc_state WHERE document_id = ?`,
+      [newDocId, doc.id],
+    );
+    await db.execute(
+      `INSERT INTO doc_updates (document_id, seq, "update", origin)
+       SELECT ?, seq, "update", origin FROM doc_updates
+       WHERE document_id = ? ORDER BY seq`,
+      [newDocId, doc.id],
+    );
+  }
+
+  // Scenes, re-linked to copied documents where the link existed.
+  const sceneRows = await db.select<
+    {
+      id: string;
+      document_id: string | null;
+      scene_number: number;
+      title: string;
+      sort_order: number;
+      aspect_ratio: string;
+    }[]
+  >(
+    `SELECT id, document_id, scene_number, title, sort_order, aspect_ratio
+     FROM scenes WHERE project_id = ? ORDER BY sort_order ASC, scene_number ASC`,
+    [sourceProjectId],
+  );
+  for (const scene of sceneRows) {
+    const newSceneId = uuid();
+    await db.execute(
+      `INSERT INTO scenes (id, project_id, document_id, scene_number, title, sort_order, aspect_ratio)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        newSceneId,
+        newProjectId,
+        scene.document_id ? (docIdMap.get(scene.document_id) ?? null) : null,
+        scene.scene_number,
+        scene.title,
+        scene.sort_order,
+        scene.aspect_ratio,
+      ],
+    );
+    // Per-shot JS loop (not INSERT..SELECT): each copied shot needs its
+    // own fresh UUID, which SQL cannot mint per row here.
+    const shotRows = await db.select<
+      {
+        sort_order: number;
+        shot_type: string;
+        camera_movement: string;
+        lens: string | null;
+        lighting: string | null;
+        audio_notes: string | null;
+        local_image_path: string | null;
+        annotation_data: string | null;
+      }[]
+    >(
+      `SELECT sort_order, shot_type, camera_movement, lens, lighting,
+              audio_notes, local_image_path, annotation_data
+       FROM shots WHERE scene_id = ? ORDER BY sort_order ASC`,
+      [scene.id],
+    );
+    for (const shot of shotRows) {
+      await db.execute(
+        `INSERT INTO shots (id, scene_id, sort_order, shot_type, camera_movement,
+                            lens, lighting, audio_notes, local_image_path, annotation_data)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          uuid(),
+          newSceneId,
+          shot.sort_order,
+          shot.shot_type,
+          shot.camera_movement,
+          shot.lens,
+          shot.lighting,
+          shot.audio_notes,
+          shot.local_image_path,
+          shot.annotation_data,
+        ],
+      );
+    }
+  }
+
+  return newProjectId;
+}
+
+// ── Document content search (Stage 1 slice 2) ───────────────────────────────
+// Matches against titles first, then the materialized text of each active
+// document (loaded through the same state/replay path as openDoc).
+// O(documents) full-text scan per query — fine at personal-project scale;
+// a persisted plain-text index column is the later optimisation if
+// profiling ever demands it.
+
+function extractFragmentText(ydoc: Y.Doc): string {
+  const frag = ydoc.getXmlFragment("default");
+  const blocks: string[] = [];
+  for (const child of frag.toArray()) {
+    if (child instanceof Y.XmlText) {
+      blocks.push(child.toString());
+    } else if (child instanceof Y.XmlElement) {
+      let inner = "";
+      for (const c of child.toArray()) {
+        if (c instanceof Y.XmlText) inner += c.toString();
+      }
+      blocks.push(inner);
+    }
+  }
+  return blocks.join("\n");
+}
+
+async function loadDocumentText(documentId: string): Promise<string> {
+  const ydoc = new Y.Doc();
+  try {
+    const state = await loadDocState(documentId);
+    if (state) {
+      Y.applyUpdate(ydoc, state);
+    } else {
+      for (const update of await loadUpdates(documentId)) {
+        Y.applyUpdate(ydoc, update);
+      }
+    }
+    return extractFragmentText(ydoc);
+  } finally {
+    ydoc.destroy();
+  }
+}
+
+export async function searchDocuments(
+  projectId: string,
+  query: string,
+): Promise<DocumentInfo[]> {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const active = (await listDocuments(projectId)).filter(
+    (d) => !d.archivedAt,
+  );
+  const results: DocumentInfo[] = [];
+  for (const doc of active) {
+    if (doc.title.toLowerCase().includes(q)) {
+      results.push(doc);
+      continue;
+    }
+    try {
+      const text = await loadDocumentText(doc.id);
+      if (text.toLowerCase().includes(q)) results.push(doc);
+    } catch (e) {
+      console.error("[db] search: failed to load document text:", doc.id, e);
+    }
+  }
+  return results;
 }

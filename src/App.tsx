@@ -7,18 +7,28 @@ import {
   createDocument,
   createProject,
   duplicateDocument,
+  duplicateProject,
   ensureAutoBackup,
   ensureSceneForProject,
   ensureSeedDocument,
   listBackups,
+  listDeletedDocuments,
+  listDeletedProjects,
   listDocuments,
   listProjects,
   moveDocument,
+  permanentDeleteDocument,
+  permanentDeleteProject,
   pruneBackups,
   renameDocument,
   renameProject,
+  restoreDocument,
+  restoreProject,
+  searchDocuments,
   setDocumentArchived,
+  setDocumentFolder,
   setProjectArchived,
+  setProjectDescription,
   stageRestore,
   touchProject,
   trashDocument,
@@ -90,6 +100,22 @@ function App() {
   const [confirmDeleteDocId, setConfirmDeleteDocId] =
     useState<string | null>(null);
   const [manageBusy, setManageBusy] = useState(false);
+  // Stage 1 slice 2: trash, folders, description, content search
+  const [deletedDocuments, setDeletedDocuments] = useState<DocumentInfo[]>([]);
+  const [deletedProjects, setDeletedProjects] = useState<ProjectInfo[]>([]);
+  const [showProjectTrash, setShowProjectTrash] = useState(false);
+  const [confirmPermDeleteProjectId, setConfirmPermDeleteProjectId] =
+    useState<string | null>(null);
+  const [confirmPermDeleteDocId, setConfirmPermDeleteDocId] =
+    useState<string | null>(null);
+  const [editingDescription, setEditingDescription] = useState(false);
+  const [descriptionDraft, setDescriptionDraft] = useState("");
+  const [newDocFolder, setNewDocFolder] = useState("");
+  const [docSearchQuery, setDocSearchQuery] = useState("");
+  const [docSearchResults, setDocSearchResults] = useState<
+    DocumentInfo[] | null
+  >(null);
+  const [docSearching, setDocSearching] = useState(false);
 
   const currentProject = projects.find((p) => p.id === projectId) ?? null;
   const currentDocument = documents.find((d) => d.id === docId) ?? null;
@@ -98,6 +124,16 @@ function App() {
   const filteredProjects = projects.filter((p) =>
     p.name.toLowerCase().includes(projectQuery.trim().toLowerCase()),
   );
+  const allFolders = [
+    ...new Set(documents.map((d) => d.folder).filter((f) => f !== "")),
+  ];
+  // Active documents grouped by folder, first-appearance order.
+  const folderGroups: { folder: string; docs: DocumentInfo[] }[] = [];
+  for (const d of activeDocs) {
+    const group = folderGroups.find((g) => g.folder === d.folder);
+    if (group) group.docs.push(d);
+    else folderGroups.push({ folder: d.folder, docs: [d] });
+  }
 
   // Status callbacks arrive from Yjs update events / flush timers, which can
   // fire while Editor syncs during a render pass (the session-(b) bug).
@@ -223,6 +259,7 @@ function App() {
     async (pid: string): Promise<DocumentInfo[]> => {
       const docs = await listDocuments(pid);
       setDocuments(docs);
+      setDeletedDocuments(await listDeletedDocuments(pid));
       const first = docs.find((d) => !d.archivedAt);
       if (first) {
         const opened = await openDoc(first.id, {
@@ -251,6 +288,9 @@ function App() {
         setRenamingProject(false);
         setRenamingDocId(null);
         setConfirmDeleteDocId(null);
+        setDocSearchResults(null);
+        setDocSearchQuery("");
+        setEditingDescription(false);
         await loadDocsAndOpenFirst(pid);
         setProjects(await listProjects());
       } catch (e) {
@@ -279,7 +319,12 @@ function App() {
 
   const refreshDocuments = useCallback(async (pid: string | null) => {
     if (!pid) return;
-    setDocuments(await listDocuments(pid));
+    const [docs, deleted] = await Promise.all([
+      listDocuments(pid),
+      listDeletedDocuments(pid),
+    ]);
+    setDocuments(docs);
+    setDeletedDocuments(deleted);
   }, []);
 
   const handleCreateProject = useCallback(async () => {
@@ -339,8 +384,15 @@ function App() {
     const title = newDocTitle.trim() || "Untitled";
     setManageBusy(true);
     try {
-      const id = await createDocument(projectId, title, newDocType);
+      const id = await createDocument(
+        projectId,
+        title,
+        newDocType,
+        newDocFolder,
+      );
       setNewDocTitle("");
+      setNewDocFolder("");
+      setDocSearchResults(null);
       await refreshDocuments(projectId);
       await openDocumentById(id);
     } catch (e) {
@@ -349,7 +401,14 @@ function App() {
     } finally {
       setManageBusy(false);
     }
-  }, [projectId, newDocTitle, newDocType, refreshDocuments, openDocumentById]);
+  }, [
+    projectId,
+    newDocTitle,
+    newDocType,
+    newDocFolder,
+    refreshDocuments,
+    openDocumentById,
+  ]);
 
   const handleOpenDocument = useCallback(
     async (id: string) => {
@@ -460,6 +519,123 @@ function App() {
     [docId, projectId, refreshDocuments, replaceCurrentDocument],
   );
 
+  // ── Stage 1 slice 2 handlers ───────────────────────────────────────────
+
+  const refreshDeletedProjects = useCallback(async () => {
+    try {
+      setDeletedProjects(await listDeletedProjects());
+    } catch (e) {
+      console.error("[app] listing trashed projects failed:", e);
+    }
+  }, []);
+
+  const handleDuplicateProject = useCallback(async () => {
+    if (!projectId) return;
+    setManageBusy(true);
+    try {
+      const copyId = await duplicateProject(projectId);
+      await switchProject(copyId);
+    } catch (e) {
+      console.error("[app] duplicate project failed:", e);
+      setOpenError(String(e));
+    } finally {
+      setManageBusy(false);
+    }
+  }, [projectId, switchProject]);
+
+  const handleSaveDescription = useCallback(async () => {
+    if (!projectId) return;
+    await setProjectDescription(projectId, descriptionDraft.trim()).catch(
+      (e) => {
+        console.error("[app] save description failed:", e);
+      },
+    );
+    setEditingDescription(false);
+    setProjects(await listProjects());
+  }, [projectId, descriptionDraft]);
+
+  const handleRestoreDeletedProject = useCallback(
+    async (id: string) => {
+      await restoreProject(id).catch((e) => {
+        console.error("[app] restore project failed:", e);
+      });
+      setProjects(await listProjects());
+      await refreshDeletedProjects();
+    },
+    [refreshDeletedProjects],
+  );
+
+  const handlePermanentDeleteProject = useCallback(
+    async (id: string) => {
+      setManageBusy(true);
+      try {
+        await permanentDeleteProject(id);
+        setConfirmPermDeleteProjectId(null);
+        await refreshDeletedProjects();
+      } catch (e) {
+        console.error("[app] permanent project delete failed:", e);
+        setOpenError(String(e));
+      } finally {
+        setManageBusy(false);
+      }
+    },
+    [refreshDeletedProjects],
+  );
+
+  const handleRestoreDeletedDocument = useCallback(
+    async (id: string) => {
+      await restoreDocument(id).catch((e) => {
+        console.error("[app] restore document failed:", e);
+      });
+      await refreshDocuments(projectId);
+    },
+    [projectId, refreshDocuments],
+  );
+
+  const handlePermanentDeleteDocument = useCallback(
+    async (id: string) => {
+      setManageBusy(true);
+      try {
+        await permanentDeleteDocument(id);
+        setConfirmPermDeleteDocId(null);
+        await refreshDocuments(projectId);
+      } catch (e) {
+        console.error("[app] permanent document delete failed:", e);
+        setOpenError(String(e));
+      } finally {
+        setManageBusy(false);
+      }
+    },
+    [projectId, refreshDocuments],
+  );
+
+  const handleSetDocumentFolder = useCallback(
+    async (id: string, folder: string) => {
+      await setDocumentFolder(id, folder).catch((e) => {
+        console.error("[app] set document folder failed:", e);
+      });
+      await refreshDocuments(projectId);
+    },
+    [projectId, refreshDocuments],
+  );
+
+  const handleSearchDocuments = useCallback(async () => {
+    if (!projectId) return;
+    if (!docSearchQuery.trim()) {
+      setDocSearchResults(null);
+      return;
+    }
+    setDocSearching(true);
+    try {
+      setDocSearchResults(await searchDocuments(projectId, docSearchQuery));
+    } catch (e) {
+      console.error("[app] document search failed:", e);
+      setOpenError(String(e));
+    } finally {
+      setDocSearching(false);
+    }
+  }, [projectId, docSearchQuery]);
+
   // Focus-mode breathing dims only while typing, undims after a short idle.
   const handleActivity = useCallback(() => {
     setTyping(true);
@@ -537,6 +713,8 @@ function App() {
         setProjectId(seed.projectId);
         setSceneId(seed.sceneId);
         setDocuments(await listDocuments(seed.projectId));
+        setDeletedDocuments(await listDeletedDocuments(seed.projectId));
+        setDeletedProjects(await listDeletedProjects());
         if (cancelled) return;
         const opened = await openDoc(seed.documentId, {
           onSaveStatus: handleSaveStatus,
@@ -590,6 +768,14 @@ function App() {
           {currentProject && (
             <p className="mt-1 truncate text-sm text-primary" title={currentProject.name}>
               {currentProject.name}
+            </p>
+          )}
+          {currentProject?.description && (
+            <p
+              className="mt-0.5 truncate text-[11px] text-secondary"
+              title={currentProject.description}
+            >
+              {currentProject.description}
             </p>
           )}
         </header>
@@ -676,6 +862,23 @@ function App() {
                 Rename
               </button>
               <button
+                onClick={() => void handleDuplicateProject()}
+                disabled={manageBusy}
+                className={`focus-ring ${smallAction}`}
+              >
+                Duplicate
+              </button>
+              <button
+                onClick={() => {
+                  setDescriptionDraft(currentProject?.description ?? "");
+                  setEditingDescription(true);
+                }}
+                disabled={manageBusy}
+                className={`focus-ring ${smallAction}`}
+              >
+                Description
+              </button>
+              <button
                 onClick={() => void handleArchiveProject()}
                 disabled={manageBusy}
                 className={`focus-ring ${smallAction}`}
@@ -738,6 +941,100 @@ function App() {
               </button>
             </div>
           )}
+
+          {editingDescription && projectId && (
+            <div className="flex gap-2">
+              <input
+                autoFocus
+                value={descriptionDraft}
+                onChange={(e) => setDescriptionDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleSaveDescription();
+                  if (e.key === "Escape") setEditingDescription(false);
+                }}
+                placeholder="Project description"
+                aria-label="Project description"
+                className={inputCls}
+              />
+              <button
+                onClick={() => void handleSaveDescription()}
+                className="focus-ring shrink-0 rounded border border-accent/50 px-2 py-1 font-mono text-[10px] text-accent transition-colors duration-200 hover:bg-accent/10"
+              >
+                Save
+              </button>
+              <button
+                onClick={() => setEditingDescription(false)}
+                className={`focus-ring shrink-0 px-1 ${smallAction}`}
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
+          {deletedProjects.length > 0 && (
+            <div>
+              <button
+                onClick={() => setShowProjectTrash((v) => !v)}
+                className={`focus-ring ${smallAction}`}
+              >
+                Trash ({deletedProjects.length}) {showProjectTrash ? "▴" : "▾"}
+              </button>
+              {showProjectTrash && (
+                <div className="mt-1 space-y-1">
+                  {deletedProjects.map((p) => (
+                    <div key={p.id} className="px-1">
+                      {confirmPermDeleteProjectId === p.id ? (
+                        <div className="flex items-center gap-2 py-0.5">
+                          <span className="truncate text-[11px] text-danger">
+                            Delete forever?
+                          </span>
+                          <button
+                            onClick={() =>
+                              void handlePermanentDeleteProject(p.id)
+                            }
+                            disabled={manageBusy}
+                            className="focus-ring shrink-0 text-[10px] text-danger disabled:opacity-40"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            onClick={() => setConfirmPermDeleteProjectId(null)}
+                            className={`focus-ring shrink-0 ${smallAction}`}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-center justify-between gap-2 py-0.5">
+                          <span className="truncate text-[11px] text-secondary/70">
+                            {p.name}
+                          </span>
+                          <span className="flex shrink-0 items-center gap-2">
+                            <button
+                              onClick={() =>
+                                void handleRestoreDeletedProject(p.id)
+                              }
+                              className={`focus-ring ${smallAction}`}
+                            >
+                              Restore
+                            </button>
+                            <button
+                              onClick={() =>
+                                setConfirmPermDeleteProjectId(p.id)
+                              }
+                              className={`focus-ring ${smallAction}`}
+                            >
+                              Delete forever
+                            </button>
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <nav className="p-3 pb-0">
@@ -773,12 +1070,82 @@ function App() {
           <p className="mt-2 mb-1 text-[10px] tracking-[0.18em] text-secondary uppercase">
             Documents
           </p>
-          {activeDocs.length === 0 && (
-            <p className="px-1 py-1 text-xs text-secondary/70">
-              No documents yet.
-            </p>
-          )}
-          {activeDocs.map((d) => {
+          <div className="mb-2 flex gap-2">
+            <input
+              value={docSearchQuery}
+              onChange={(e) => setDocSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void handleSearchDocuments();
+              }}
+              placeholder="Search titles & text"
+              aria-label="Search documents by title and content"
+              className={inputCls}
+            />
+            <button
+              onClick={() => void handleSearchDocuments()}
+              disabled={docSearching || !projectId}
+              className="focus-ring shrink-0 rounded border border-border px-2 py-1 font-mono text-[10px] text-secondary transition-colors duration-200 hover:border-accent/50 hover:text-accent disabled:opacity-40"
+            >
+              {docSearching ? "…" : "Search"}
+            </button>
+          </div>
+
+          {docSearchResults ? (
+            <>
+              <div className="mb-1 flex items-center justify-between px-1">
+                <p className="text-[11px] text-secondary">
+                  {docSearchResults.length} result
+                  {docSearchResults.length === 1 ? "" : "s"} for “
+                  {docSearchQuery.trim()}”
+                </p>
+                <button
+                  onClick={() => {
+                    setDocSearchResults(null);
+                    setDocSearchQuery("");
+                  }}
+                  className={`focus-ring ${smallAction}`}
+                >
+                  Clear
+                </button>
+              </div>
+              {docSearchResults.length === 0 && (
+                <p className="px-1 py-1 text-xs text-secondary/70">
+                  No matches.
+                </p>
+              )}
+              {docSearchResults.map((d) => (
+                <button
+                  key={d.id}
+                  onClick={() => void handleOpenDocument(d.id)}
+                  disabled={manageBusy}
+                  className={`mb-1 flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors duration-200 disabled:opacity-40 ${
+                    d.id === docId
+                      ? "bg-surface-highlight text-primary"
+                      : "text-secondary hover:bg-surface-highlight hover:text-primary"
+                  }`}
+                >
+                  <span className="truncate">{d.title}</span>
+                  <span className="shrink-0 font-mono text-[9px] text-secondary/70 uppercase">
+                    {d.folder || d.type}
+                  </span>
+                </button>
+              ))}
+            </>
+          ) : (
+            <>
+              {activeDocs.length === 0 && (
+                <p className="px-1 py-1 text-xs text-secondary/70">
+                  No documents yet.
+                </p>
+              )}
+              {folderGroups.map((group) => (
+                <div key={group.folder || "__ungrouped"}>
+                  {group.folder && (
+                    <p className="mt-2 mb-1 px-2 font-mono text-[10px] tracking-[0.14em] text-accent/80 uppercase">
+                      {group.folder}
+                    </p>
+                  )}
+                  {group.docs.map((d) => {
             const isCurrent = d.id === docId;
             return (
               <div
@@ -849,6 +1216,23 @@ function App() {
                     >
                       Duplicate
                     </button>
+                    <select
+                      value={d.folder}
+                      onChange={(e) =>
+                        void handleSetDocumentFolder(d.id, e.target.value)
+                      }
+                      disabled={manageBusy}
+                      aria-label="Document folder"
+                      title="Move to folder"
+                      className="rounded border border-border bg-surface-highlight px-1 py-0.5 text-[10px] text-secondary disabled:opacity-40"
+                    >
+                      <option value="">No folder</option>
+                      {allFolders.map((f) => (
+                        <option key={f} value={f}>
+                          {f}
+                        </option>
+                      ))}
+                    </select>
                     <button
                       onClick={() => void handleMoveDocument(d.id, "up")}
                       disabled={manageBusy}
@@ -902,7 +1286,11 @@ function App() {
                 )}
               </div>
             );
-          })}
+                  })}
+                </div>
+              ))}
+            </>
+          )}
 
           {/* Create document */}
           <div className="mt-3 space-y-2 border-t border-border pt-3">
@@ -914,6 +1302,16 @@ function App() {
               }}
               placeholder="Document title"
               aria-label="New document title"
+              className={`${inputCls} w-full`}
+            />
+            <input
+              value={newDocFolder}
+              onChange={(e) => setNewDocFolder(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void handleCreateDocument();
+              }}
+              placeholder="Folder (optional)"
+              aria-label="New document folder"
               className={`${inputCls} w-full`}
             />
             <div className="flex gap-2">
@@ -960,6 +1358,62 @@ function App() {
                   >
                     Restore
                   </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {deletedDocuments.length > 0 && (
+            <div className="mt-3 border-t border-border pt-3">
+              <p className="mb-1 text-[10px] tracking-[0.18em] text-secondary uppercase">
+                Trash
+              </p>
+              {deletedDocuments.map((d) => (
+                <div key={d.id} className="px-2 py-1">
+                  {confirmPermDeleteDocId === d.id ? (
+                    <div className="flex items-center gap-2">
+                      <span className="truncate text-[11px] text-danger">
+                        Delete forever?
+                      </span>
+                      <button
+                        onClick={() =>
+                          void handlePermanentDeleteDocument(d.id)
+                        }
+                        disabled={manageBusy}
+                        className="focus-ring shrink-0 text-[10px] text-danger disabled:opacity-40"
+                      >
+                        Confirm
+                      </button>
+                      <button
+                        onClick={() => setConfirmPermDeleteDocId(null)}
+                        className={`focus-ring shrink-0 ${smallAction}`}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-[11px] text-secondary/70">
+                        {d.title}
+                      </span>
+                      <span className="flex shrink-0 items-center gap-2">
+                        <button
+                          onClick={() =>
+                            void handleRestoreDeletedDocument(d.id)
+                          }
+                          className={`focus-ring ${smallAction}`}
+                        >
+                          Restore
+                        </button>
+                        <button
+                          onClick={() => setConfirmPermDeleteDocId(d.id)}
+                          className={`focus-ring ${smallAction}`}
+                        >
+                          Delete forever
+                        </button>
+                      </span>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

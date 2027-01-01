@@ -119,6 +119,12 @@ fn migrations() -> Vec<Migration> {
             sql: include_str!("../migrations/0003_project_document_management.sql"),
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 4,
+            description: "document_folders",
+            sql: include_str!("../migrations/0004_document_folders.sql"),
+            kind: MigrationKind::Up,
+        },
     ]
 }
 
