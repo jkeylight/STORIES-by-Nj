@@ -213,42 +213,34 @@ export const Search = Extension.create({
     return {
       setSearchTerm:
         ({ term, caseSensitive }) =>
-        ({ tr, dispatch }) => {
-          if (!dispatch) return false;
+        ({ tr }) => {
           const meta: SearchMeta = { term };
           if (caseSensitive !== undefined) meta.caseSensitive = caseSensitive;
           tr.setMeta(searchPluginKey, meta);
-          dispatch(tr);
           return true;
         },
 
       findNext:
         () =>
-        ({ editor, dispatch }) => {
-          if (!dispatch) return false;
+        ({ editor, tr }) => {
           const state = getSearchState(editor);
           if (state.results.length === 0) return false;
           const selTo = editor.state.selection.to;
           let idx = state.results.findIndex((r) => r.from >= selTo);
           if (idx === -1) idx = 0; // wrap
           const match = state.results[idx];
-          const tr = editor.state.tr
-            .setSelection(
-              TextSelection.create(editor.state.doc, match.from, match.to),
-            )
+          tr.setSelection(TextSelection.create(tr.doc, match.from, match.to))
             .setMeta(
               searchPluginKey,
               { currentIndex: idx } satisfies SearchMeta,
             );
           tr.scrollIntoView();
-          dispatch(tr);
           return true;
         },
 
       findPrevious:
         () =>
-        ({ editor, dispatch }) => {
-          if (!dispatch) return false;
+        ({ editor, tr }) => {
           const state = getSearchState(editor);
           if (state.results.length === 0) return false;
           const selFrom = editor.state.selection.from;
@@ -261,28 +253,22 @@ export const Search = Extension.create({
           }
           if (idx === -1) idx = state.results.length - 1; // wrap
           const match = state.results[idx];
-          const tr = editor.state.tr
-            .setSelection(
-              TextSelection.create(editor.state.doc, match.from, match.to),
-            )
+          tr.setSelection(TextSelection.create(tr.doc, match.from, match.to))
             .setMeta(
               searchPluginKey,
               { currentIndex: idx } satisfies SearchMeta,
             );
           tr.scrollIntoView();
-          dispatch(tr);
           return true;
         },
 
       replaceCurrent:
         (replacement) =>
-        ({ editor, dispatch }) => {
-          if (!dispatch) return false;
+        ({ editor, tr }) => {
           const state = getSearchState(editor);
           const idx = state.currentIndex;
           if (idx < 0 || idx >= state.results.length) return false;
           const match = state.results[idx];
-          const tr = editor.state.tr;
           applyReplacement(tr, match.from, match.to, replacement, editor.schema);
           // Work out where the following match now sits in the new doc.
           const resultsAfter = findMatches(
@@ -309,17 +295,14 @@ export const Search = Extension.create({
             currentIndex: nextIdx,
           } satisfies SearchMeta);
           tr.scrollIntoView();
-          dispatch(tr);
           return true;
         },
 
       replaceAll:
         (replacement) =>
-        ({ editor, dispatch }) => {
-          if (!dispatch) return false;
+        ({ editor, tr }) => {
           const state = getSearchState(editor);
           if (state.results.length === 0) return false;
-          const tr = editor.state.tr;
           // Descending order: replacing later ranges first keeps every
           // earlier (from,to) position valid in the evolving document.
           for (let i = state.results.length - 1; i >= 0; i--) {
@@ -336,7 +319,6 @@ export const Search = Extension.create({
           tr.setMeta(searchPluginKey, {
             currentIndex: -1,
           } satisfies SearchMeta);
-          dispatch(tr);
           return true;
         },
     };

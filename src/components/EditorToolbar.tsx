@@ -61,7 +61,12 @@ function ToolbarButton({ title, active, disabled, onClick, children }: ToolbarBu
       aria-label={title}
       aria-pressed={active || undefined}
       disabled={disabled}
-      onClick={onClick}
+      // mousedown + preventDefault: never steal focus/selection from the
+      // editor (the classic toolbar bug that makes Bold appear dead).
+      onMouseDown={(e) => {
+        e.preventDefault();
+        onClick();
+      }}
       className={`${btnBase} ${active ? btnActive : ""}`}
     >
       {children}
@@ -309,7 +314,10 @@ export function FindReplacePanel({ editor, onClose }: FindReplacePanelProps) {
           title="Previous match"
           aria-label="Previous match"
           disabled={ui.count === 0}
-          onClick={() => editor.commands.findPrevious()}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            editor.commands.findPrevious();
+          }}
           className={btnBase}
         >
           <ChevronUp className={iconCls} />
@@ -319,7 +327,10 @@ export function FindReplacePanel({ editor, onClose }: FindReplacePanelProps) {
           title="Next match (Enter)"
           aria-label="Next match"
           disabled={ui.count === 0}
-          onClick={() => editor.commands.findNext()}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            editor.commands.findNext();
+          }}
           className={btnBase}
         >
           <ChevronDown className={iconCls} />
@@ -367,7 +378,10 @@ export function FindReplacePanel({ editor, onClose }: FindReplacePanelProps) {
         <button
           type="button"
           disabled={ui.count === 0}
-          onClick={() => editor.commands.replaceCurrent(replaceTerm)}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            editor.commands.replaceCurrent(replaceTerm);
+          }}
           className={smallBtn}
         >
           Replace
@@ -375,7 +389,10 @@ export function FindReplacePanel({ editor, onClose }: FindReplacePanelProps) {
         <button
           type="button"
           disabled={ui.count === 0}
-          onClick={() => editor.commands.replaceAll(replaceTerm)}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            editor.commands.replaceAll(replaceTerm);
+          }}
           className={smallBtn}
         >
           Replace all
