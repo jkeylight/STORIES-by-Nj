@@ -25,3 +25,10 @@ dist-ssr
 
 # No markdown files in GitHub (spec + notes stay local)
 *.md
+
+# Local database + stray screenshots (never commit)
+/stories.db
+/stories.db-journal
+/stories.db-wal
+/stories.db-shm
+/mintty.*.png
