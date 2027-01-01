@@ -1,19 +1,25 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useLenis } from "./lib/lenis";
+import { ensureSeedDocument } from "./lib/db";
+import { openDoc, type OpenDoc } from "./lib/crdt";
+import { Editor } from "./components/Editor";
 
 /**
- * Director's Viewfinder — Phase 0 shell.
+ * Director's Viewfinder — Phase 1 shell.
  *
- * Proves the three load-bearing pieces before any editor work:
+ * Load-bearing pieces:
  *   1. Lenis mounts once and tears down cleanly (StrictMode-safe)
  *   2. Tailwind v4 theme tokens resolve (background/surface/accent/…)
- *   3. Constraint-driven focus mode animates without layout thrash
+ *   3. Focus mode animates without layout thrash
+ *   4. CRDT document opens from SQLite and persists through kills (S1 gate)
  */
 function App() {
   const lenis = useLenis();
   const [focus, setFocus] = useState(false);
-  const [typed, setTyped] = useState("");
-  const surfaceRef = useRef<HTMLDivElement>(null);
+  const [chars, setChars] = useState(0);
+  const [doc, setDoc] = useState<OpenDoc | null>(null);
+  const [docId, setDocId] = useState<string | null>(null);
+  const [openError, setOpenError] = useState<string | null>(null);
 
   // Esc exits focus mode; edge-hover re-enters
   useEffect(() => {
@@ -24,8 +30,35 @@ function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // Open the CRDT document — StrictMode-safe: cancel flag + destroy.
+  useEffect(() => {
+    let cancelled = false;
+    let opened: OpenDoc | null = null;
+    (async () => {
+      try {
+        const seed = await ensureSeedDocument();
+        if (cancelled) return;
+        opened = await openDoc(seed.documentId);
+        if (cancelled) {
+          await opened.destroy();
+          return;
+        }
+        setDocId(seed.documentId);
+        setDoc(opened);
+      } catch (e) {
+        console.error("[app] failed to open document:", e);
+        if (!cancelled) setOpenError(String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+      void opened?.destroy();
+      setDoc(null);
+    };
+  }, []);
+
   // When typing, the UI breathes — chrome dims to 8%
-  const breathing = focus && typed.length > 0;
+  const breathing = focus && chars > 0;
 
   return (
     <div className="flex h-full overflow-hidden bg-background text-primary">
@@ -87,27 +120,23 @@ function App() {
           </div>
         </header>
 
-        {/* Measure locks to ~66ch — the constraint that makes focus feel right */}
+        {/* Measure locks to ~66ch — the constraint that makes focus feel right.
+            data-lenis-prevent: wheel events here scroll natively (spike S2). */}
         <div className="flex-1 overflow-y-auto" data-lenis-prevent>
-          <div
-            ref={surfaceRef}
-            contentEditable
-            suppressContentEditableWarning
-            spellCheck={false}
-            onInput={(e) => setTyped(e.currentTarget.textContent ?? "")}
-            role="textbox"
-            aria-label="Writing surface"
-            aria-multiline="true"
-            tabIndex={0}
-            className="editor-surface focus-ring mx-auto my-16 w-full max-w-[66ch] px-6 text-lg"
-          >
-            <p>
-              The camera does not record what happened. It records what you
-              decided to look at.
-            </p>
-            <p className="text-secondary">
-              Begin drafting — the interface recedes as you type.
-            </p>
+          <div className="mx-auto my-16 w-full max-w-[66ch] px-6 text-lg">
+            {openError ? (
+              <p className="font-mono text-sm text-danger">
+                Failed to open document: {openError}
+              </p>
+            ) : doc ? (
+              <Editor
+                key={docId ?? "doc"}
+                ydoc={doc.ydoc}
+                onChange={setChars}
+              />
+            ) : (
+              <p className="text-secondary">Opening document…</p>
+            )}
           </div>
         </div>
 
@@ -115,7 +144,7 @@ function App() {
           className="flex items-center justify-between border-t border-border px-6 py-2 font-mono text-[11px] text-secondary transition-opacity duration-[600ms]"
           style={{ opacity: breathing ? 0.08 : 1 }}
         >
-          <span>{typed.length} chars</span>
+          <span>{chars} chars</span>
           <span>{lenis ? "lenis · autoRaf" : "lenis · initializing"}</span>
           <span>60fps target</span>
         </footer>
