@@ -98,7 +98,9 @@ async function doSeed(): Promise<SeedDoc> {
   const db = await getDb();
 
   const projects = await db.select<{ id: string }[]>(
-    "SELECT id FROM projects ORDER BY created_at LIMIT 1",
+    `SELECT id FROM projects
+     WHERE deleted_at IS NULL AND archived_at IS NULL
+     ORDER BY COALESCE(last_opened_at, created_at) DESC LIMIT 1`,
   );
   let projectId: string;
   if (projects.length === 0) {
@@ -110,9 +112,15 @@ async function doSeed(): Promise<SeedDoc> {
   } else {
     projectId = projects[0].id;
   }
+  await db.execute(
+    `UPDATE projects SET last_opened_at = ${NOW} WHERE id = ?`,
+    [projectId],
+  );
 
   const docs = await db.select<{ id: string }[]>(
-    "SELECT id FROM documents WHERE project_id = ? AND type = 'prose' ORDER BY sort_order LIMIT 1",
+    `SELECT id FROM documents
+     WHERE project_id = ? AND deleted_at IS NULL AND archived_at IS NULL
+     ORDER BY sort_order, created_at LIMIT 1`,
     [projectId],
   );
   let documentId: string;
@@ -207,6 +215,11 @@ export async function appendUpdate(
      SELECT ?, COALESCE(MAX(seq), 0) + 1, ?, ? FROM doc_updates
      WHERE document_id = ?`,
     [documentId, toParam(update), origin, documentId],
+  );
+  // Keep documents.updated_at meaning "last edited" (dashboard recency).
+  await db.execute(
+    `UPDATE documents SET updated_at = ${NOW} WHERE id = ?`,
+    [documentId],
   );
 }
 
@@ -439,4 +452,306 @@ export async function checkIntegrity(): Promise<string> {
     "PRAGMA integrity_check",
   );
   return rows[0]?.integrity_check ?? "unknown";
+}
+
+// ── Projects & documents (Stage 1) ──────────────────────────────────────────
+// Lifecycle columns come from migration 0003: archived_at / deleted_at are
+// nullable timestamps (NULL = live), so archive and trash are reversible
+// soft states — nothing is destroyed until a future permanent-delete flow.
+
+export interface ProjectInfo {
+  id: string;
+  name: string;
+  description: string;
+  archivedAt: string | null;
+  lastOpenedAt: string | null;
+  updatedAt: string;
+}
+
+export type DocumentType = "prose" | "screenplay" | "treatment";
+
+export interface DocumentInfo {
+  id: string;
+  projectId: string;
+  title: string;
+  type: DocumentType;
+  sortOrder: number;
+  archivedAt: string | null;
+  updatedAt: string;
+}
+
+interface ProjectRow {
+  id: string;
+  name: string;
+  description: string;
+  archived_at: string | null;
+  last_opened_at: string | null;
+  updated_at: string;
+}
+
+interface DocumentRow {
+  id: string;
+  project_id: string;
+  title: string;
+  type: DocumentType;
+  sort_order: number;
+  archived_at: string | null;
+  updated_at: string;
+}
+
+const toProject = (r: ProjectRow): ProjectInfo => ({
+  id: r.id,
+  name: r.name,
+  description: r.description ?? "",
+  archivedAt: r.archived_at,
+  lastOpenedAt: r.last_opened_at,
+  updatedAt: r.updated_at,
+});
+
+const toDocument = (r: DocumentRow): DocumentInfo => ({
+  id: r.id,
+  projectId: r.project_id,
+  title: r.title,
+  type: r.type,
+  sortOrder: r.sort_order,
+  archivedAt: r.archived_at,
+  updatedAt: r.updated_at,
+});
+
+/** Live projects (deleted excluded; archived only when requested),
+ *  most-recently-opened first. */
+export async function listProjects(
+  includeArchived = false,
+): Promise<ProjectInfo[]> {
+  const db = await getDb();
+  const rows = await db.select<ProjectRow[]>(
+    `SELECT id, name, description, archived_at, last_opened_at, updated_at
+     FROM projects
+     WHERE deleted_at IS NULL ${includeArchived ? "" : "AND archived_at IS NULL"}
+     ORDER BY COALESCE(last_opened_at, updated_at) DESC`,
+  );
+  return rows.map(toProject);
+}
+
+export async function createProject(name: string): Promise<string> {
+  const db = await getDb();
+  const id = uuid();
+  await db.execute(
+    "INSERT INTO projects (id, name, aspect_ratio) VALUES (?, ?, '16:9')",
+    [id, name],
+  );
+  return id;
+}
+
+export async function renameProject(
+  projectId: string,
+  name: string,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `UPDATE projects SET name = ?, updated_at = ${NOW} WHERE id = ?`,
+    [name, projectId],
+  );
+}
+
+export async function setProjectArchived(
+  projectId: string,
+  archived: boolean,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `UPDATE projects SET archived_at = ${archived ? NOW : "NULL"},
+       updated_at = ${NOW} WHERE id = ?`,
+    [projectId],
+  );
+}
+
+export async function trashProject(projectId: string): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `UPDATE projects SET deleted_at = ${NOW}, updated_at = ${NOW} WHERE id = ?`,
+    [projectId],
+  );
+}
+
+export async function restoreProject(projectId: string): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `UPDATE projects SET deleted_at = NULL, updated_at = ${NOW} WHERE id = ?`,
+    [projectId],
+  );
+}
+
+export async function touchProject(projectId: string): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `UPDATE projects SET last_opened_at = ${NOW} WHERE id = ?`,
+    [projectId],
+  );
+}
+
+/** All non-deleted documents of a project (archived included — the UI
+ *  splits them into active/archived sections), in display order. */
+export async function listDocuments(
+  projectId: string,
+): Promise<DocumentInfo[]> {
+  const db = await getDb();
+  const rows = await db.select<DocumentRow[]>(
+    `SELECT id, project_id, title, type, sort_order, archived_at, updated_at
+     FROM documents
+     WHERE project_id = ? AND deleted_at IS NULL
+     ORDER BY sort_order ASC, created_at ASC`,
+    [projectId],
+  );
+  return rows.map(toDocument);
+}
+
+export async function createDocument(
+  projectId: string,
+  title: string,
+  type: DocumentType,
+): Promise<string> {
+  const db = await getDb();
+  const id = uuid();
+  await db.execute(
+    `INSERT INTO documents (id, project_id, title, type, sort_order)
+     SELECT ?, ?, ?, ?, COALESCE(MAX(sort_order), 0) + 1
+     FROM documents WHERE project_id = ?`,
+    [id, projectId, title, type, projectId],
+  );
+  return id;
+}
+
+export async function renameDocument(
+  documentId: string,
+  title: string,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `UPDATE documents SET title = ?, updated_at = ${NOW} WHERE id = ?`,
+    [title, documentId],
+  );
+}
+
+export async function setDocumentArchived(
+  documentId: string,
+  archived: boolean,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `UPDATE documents SET archived_at = ${archived ? NOW : "NULL"},
+       updated_at = ${NOW} WHERE id = ?`,
+    [documentId],
+  );
+}
+
+export async function trashDocument(documentId: string): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `UPDATE documents SET deleted_at = ${NOW}, updated_at = ${NOW} WHERE id = ?`,
+    [documentId],
+  );
+}
+
+/**
+ * Duplicates a document including its CRDT state and full update log,
+ * copied SQL-side (blobs never round-trip through JS). Returns the new id.
+ */
+export async function duplicateDocument(
+  documentId: string,
+): Promise<string> {
+  const db = await getDb();
+  const rows = await db.select<DocumentRow[]>(
+    `SELECT id, project_id, title, type, sort_order, archived_at, updated_at
+     FROM documents WHERE id = ?`,
+    [documentId],
+  );
+  const source = rows[0];
+  if (!source) throw new Error(`duplicateDocument: not found ${documentId}`);
+
+  const newId = uuid();
+  const maxRows = await db.select<{ max_sort: number }[]>(
+    "SELECT COALESCE(MAX(sort_order), 0) AS max_sort FROM documents WHERE project_id = ?",
+    [source.project_id],
+  );
+  await db.execute(
+    `INSERT INTO documents (id, project_id, parent_id, title, type, sort_order)
+     VALUES (?, ?, NULL, ?, ?, ?)`,
+    [
+      newId,
+      source.project_id,
+      `${source.title} (copy)`,
+      source.type,
+      Number(maxRows[0]?.max_sort ?? 0) + 1,
+    ],
+  );
+  await db.execute(
+    `INSERT INTO doc_state (document_id, state, state_vector)
+     SELECT ?, state, state_vector FROM doc_state WHERE document_id = ?`,
+    [newId, documentId],
+  );
+  await db.execute(
+    `INSERT INTO doc_updates (document_id, seq, "update", origin)
+     SELECT ?, seq, "update", origin FROM doc_updates
+     WHERE document_id = ? ORDER BY seq`,
+    [newId, documentId],
+  );
+  return newId;
+}
+
+/** Moves a document one step up/down among its project's active documents,
+ *  then rewrites sort_order 0..n-1 so ordering stays dense and stable. */
+export async function moveDocument(
+  documentId: string,
+  direction: "up" | "down",
+): Promise<void> {
+  const db = await getDb();
+  const prow = await db.select<{ project_id: string }[]>(
+    "SELECT project_id FROM documents WHERE id = ?",
+    [documentId],
+  );
+  const projectId = prow[0]?.project_id;
+  if (!projectId) return;
+
+  const active = (await listDocuments(projectId)).filter(
+    (d) => !d.archivedAt,
+  );
+  const index = active.findIndex((d) => d.id === documentId);
+  const target = direction === "up" ? index - 1 : index + 1;
+  if (index < 0 || target < 0 || target >= active.length) return;
+
+  const [moved] = active.splice(index, 1);
+  active.splice(target, 0, moved);
+  for (const [i, doc] of active.entries()) {
+    await db.execute("UPDATE documents SET sort_order = ? WHERE id = ?", [
+      i,
+      doc.id,
+    ]);
+  }
+}
+
+/** First scene of a project, creating "Sequence 01" when the project has
+ *  none yet (the storyboard always hangs off a scene row). */
+export async function ensureSceneForProject(
+  projectId: string,
+): Promise<string> {
+  const db = await getDb();
+  const scenes = await db.select<{ id: string }[]>(
+    "SELECT id FROM scenes WHERE project_id = ? ORDER BY sort_order, scene_number LIMIT 1",
+    [projectId],
+  );
+  if (scenes.length > 0) return scenes[0].id;
+
+  const nums = await db.select<{ max_num: number }[]>(
+    "SELECT COALESCE(MAX(scene_number), 0) AS max_num FROM scenes WHERE project_id = ?",
+    [projectId],
+  );
+  const sceneNumber = Number(nums[0]?.max_num ?? 0) + 1;
+  const id = uuid();
+  await db.execute(
+    `INSERT INTO scenes (id, project_id, scene_number, title, sort_order)
+     VALUES (?, ?, ?, 'Sequence 01', ?)`,
+    [id, projectId, sceneNumber, sceneNumber],
+  );
+  return id;
 }

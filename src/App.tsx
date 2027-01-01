@@ -4,12 +4,29 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useLenis } from "./lib/lenis";
 import {
   createBackup,
+  createDocument,
+  createProject,
+  duplicateDocument,
   ensureAutoBackup,
+  ensureSceneForProject,
   ensureSeedDocument,
   listBackups,
+  listDocuments,
+  listProjects,
+  moveDocument,
   pruneBackups,
+  renameDocument,
+  renameProject,
+  setDocumentArchived,
+  setProjectArchived,
   stageRestore,
+  touchProject,
+  trashDocument,
+  trashProject,
   type BackupInfo,
+  type DocumentInfo,
+  type DocumentType,
+  type ProjectInfo,
 } from "./lib/db";
 import { openDoc, type OpenDoc, type SaveStatus } from "./lib/crdt";
 import { Editor } from "./components/Editor";
@@ -25,17 +42,16 @@ const SAVE_STATUS_LABEL: Record<SaveStatus, string> = {
 };
 
 /**
- * Director's Viewfinder — Phase 1 shell + Stage 0 save reliability.
+ * Director's Viewfinder — Stage 0 reliability + Stage 1 projects/documents.
  *
  * Load-bearing pieces:
  *   1. Lenis mounts once and tears down cleanly (StrictMode-safe)
- *   2. Tailwind v4 theme tokens resolve (background/surface/accent/…)
- *   3. Focus mode dims chrome only while actively typing (Stage 0 fix:
- *      previously `chars > 0` kept it dimmed forever once text existed)
- *   4. CRDT document opens from SQLite and persists through kills (S1 gate)
- *   5. Save status is visible and failures are retryable — the UI never
- *      reports "Saved" before the write resolves (TTD §3.1)
- *   6. Window close flushes pending writes before allowing close
+ *   2. Focus mode dims chrome only while actively typing
+ *   3. CRDT documents open from SQLite and persist through kills (S1 gate);
+ *      switching documents/projects always destroys (flushes) the old doc
+ *      before opening the next one
+ *   4. Save status is visible and failures are retryable (TTD §3.1)
+ *   5. Window close flushes pending writes before allowing close
  */
 function App() {
   useLenis();
@@ -56,6 +72,32 @@ function App() {
   const [backups, setBackups] = useState<BackupInfo[]>([]);
   const [restoreName, setRestoreName] = useState<string | null>(null);
   const [restoreBusy, setRestoreBusy] = useState(false);
+
+  // ── Stage 1: projects & documents ──────────────────────────────────────
+  const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  const [projectId, setProjectId] = useState<string | null>(null);
+  const [documents, setDocuments] = useState<DocumentInfo[]>([]);
+  const [projectQuery, setProjectQuery] = useState("");
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [newProjectName, setNewProjectName] = useState("");
+  const [renamingProject, setRenamingProject] = useState(false);
+  const [projectNameDraft, setProjectNameDraft] = useState("");
+  const [confirmDeleteProject, setConfirmDeleteProject] = useState(false);
+  const [newDocTitle, setNewDocTitle] = useState("");
+  const [newDocType, setNewDocType] = useState<DocumentType>("prose");
+  const [renamingDocId, setRenamingDocId] = useState<string | null>(null);
+  const [docTitleDraft, setDocTitleDraft] = useState("");
+  const [confirmDeleteDocId, setConfirmDeleteDocId] =
+    useState<string | null>(null);
+  const [manageBusy, setManageBusy] = useState(false);
+
+  const currentProject = projects.find((p) => p.id === projectId) ?? null;
+  const currentDocument = documents.find((d) => d.id === docId) ?? null;
+  const activeDocs = documents.filter((d) => !d.archivedAt);
+  const archivedDocs = documents.filter((d) => d.archivedAt);
+  const filteredProjects = projects.filter((p) =>
+    p.name.toLowerCase().includes(projectQuery.trim().toLowerCase()),
+  );
 
   // Status callbacks arrive from Yjs update events / flush timers, which can
   // fire while Editor syncs during a render pass (the session-(b) bug).
@@ -149,6 +191,275 @@ function App() {
       });
   }, [refreshBackups]);
 
+  // ── Document/project lifecycle ─────────────────────────────────────────
+
+  const closeCurrentDoc = useCallback(async () => {
+    const current = docRef.current;
+    docRef.current = null;
+    setDoc(null);
+    setDocId(null);
+    setChars(0);
+    if (current) {
+      await current.destroy().catch((e) => {
+        console.error("[app] closing document failed:", e);
+      });
+    }
+  }, []);
+
+  const openDocumentById = useCallback(
+    async (id: string) => {
+      await closeCurrentDoc();
+      const opened = await openDoc(id, { onSaveStatus: handleSaveStatus });
+      docRef.current = opened;
+      setDocId(id);
+      setDoc(opened);
+    },
+    [closeCurrentDoc, handleSaveStatus],
+  );
+
+  /** Reloads a project's documents and opens its first active one (if any),
+   *  assuming no document is currently open. Returns the document list. */
+  const loadDocsAndOpenFirst = useCallback(
+    async (pid: string): Promise<DocumentInfo[]> => {
+      const docs = await listDocuments(pid);
+      setDocuments(docs);
+      const first = docs.find((d) => !d.archivedAt);
+      if (first) {
+        const opened = await openDoc(first.id, {
+          onSaveStatus: handleSaveStatus,
+        });
+        docRef.current = opened;
+        setDocId(first.id);
+        setDoc(opened);
+      }
+      return docs;
+    },
+    [handleSaveStatus],
+  );
+
+  const switchProject = useCallback(
+    async (pid: string) => {
+      setManageBusy(true);
+      try {
+        await touchProject(pid).catch((e) => {
+          console.error("[app] touching project failed:", e);
+        });
+        await closeCurrentDoc();
+        setSceneId(await ensureSceneForProject(pid));
+        setProjectId(pid);
+        setConfirmDeleteProject(false);
+        setRenamingProject(false);
+        setRenamingDocId(null);
+        setConfirmDeleteDocId(null);
+        await loadDocsAndOpenFirst(pid);
+        setProjects(await listProjects());
+      } catch (e) {
+        console.error("[app] switch project failed:", e);
+        setOpenError(String(e));
+      } finally {
+        setManageBusy(false);
+      }
+    },
+    [closeCurrentDoc, loadDocsAndOpenFirst],
+  );
+
+  /** After the current project was archived/trashed: switch to the first
+   *  remaining project, or create a fresh Untitled Project (the app always
+   *  has exactly the seeded fallback of one project). */
+  const switchAwayFromRemovedProject = useCallback(async () => {
+    const remaining = await listProjects();
+    setProjects(remaining);
+    if (remaining.length > 0) {
+      await switchProject(remaining[0].id);
+    } else {
+      const freshId = await createProject("Untitled Project");
+      await switchProject(freshId);
+    }
+  }, [switchProject]);
+
+  const refreshDocuments = useCallback(async (pid: string | null) => {
+    if (!pid) return;
+    setDocuments(await listDocuments(pid));
+  }, []);
+
+  const handleCreateProject = useCallback(async () => {
+    const name = newProjectName.trim() || "Untitled Project";
+    setCreatingProject(false);
+    setNewProjectName("");
+    const id = await createProject(name).catch((e) => {
+      console.error("[app] create project failed:", e);
+      return null;
+    });
+    if (id) await switchProject(id);
+  }, [newProjectName, switchProject]);
+
+  const handleRenameProject = useCallback(async () => {
+    if (!projectId) return;
+    const name = projectNameDraft.trim();
+    if (name) {
+      await renameProject(projectId, name).catch((e) => {
+        console.error("[app] rename project failed:", e);
+      });
+    }
+    setRenamingProject(false);
+    setProjects(await listProjects());
+  }, [projectId, projectNameDraft]);
+
+  const handleArchiveProject = useCallback(async () => {
+    if (!projectId) return;
+    setManageBusy(true);
+    try {
+      await setProjectArchived(projectId, true);
+      await switchAwayFromRemovedProject();
+    } catch (e) {
+      console.error("[app] archive project failed:", e);
+      setOpenError(String(e));
+    } finally {
+      setManageBusy(false);
+    }
+  }, [projectId, switchAwayFromRemovedProject]);
+
+  const handleDeleteProject = useCallback(async () => {
+    if (!projectId) return;
+    setManageBusy(true);
+    try {
+      await trashProject(projectId);
+      setConfirmDeleteProject(false);
+      await switchAwayFromRemovedProject();
+    } catch (e) {
+      console.error("[app] delete project failed:", e);
+      setOpenError(String(e));
+    } finally {
+      setManageBusy(false);
+    }
+  }, [projectId, switchAwayFromRemovedProject]);
+
+  const handleCreateDocument = useCallback(async () => {
+    if (!projectId) return;
+    const title = newDocTitle.trim() || "Untitled";
+    setManageBusy(true);
+    try {
+      const id = await createDocument(projectId, title, newDocType);
+      setNewDocTitle("");
+      await refreshDocuments(projectId);
+      await openDocumentById(id);
+    } catch (e) {
+      console.error("[app] create document failed:", e);
+      setOpenError(String(e));
+    } finally {
+      setManageBusy(false);
+    }
+  }, [projectId, newDocTitle, newDocType, refreshDocuments, openDocumentById]);
+
+  const handleOpenDocument = useCallback(
+    async (id: string) => {
+      if (id === docId) return;
+      setManageBusy(true);
+      try {
+        await openDocumentById(id);
+      } catch (e) {
+        console.error("[app] open document failed:", e);
+        setOpenError(String(e));
+      } finally {
+        setManageBusy(false);
+      }
+    },
+    [docId, openDocumentById],
+  );
+
+  const handleRenameDocument = useCallback(
+    async (id: string) => {
+      const title = docTitleDraft.trim();
+      if (title) {
+        await renameDocument(id, title).catch((e) => {
+          console.error("[app] rename document failed:", e);
+        });
+      }
+      setRenamingDocId(null);
+      await refreshDocuments(projectId);
+    },
+    [docTitleDraft, projectId, refreshDocuments],
+  );
+
+  const handleDuplicateDocument = useCallback(
+    async (id: string) => {
+      setManageBusy(true);
+      try {
+        await duplicateDocument(id);
+        await refreshDocuments(projectId);
+      } catch (e) {
+        console.error("[app] duplicate document failed:", e);
+        setOpenError(String(e));
+      } finally {
+        setManageBusy(false);
+      }
+    },
+    [projectId, refreshDocuments],
+  );
+
+  const handleMoveDocument = useCallback(
+    async (id: string, direction: "up" | "down") => {
+      await moveDocument(id, direction).catch((e) => {
+        console.error("[app] move document failed:", e);
+      });
+      await refreshDocuments(projectId);
+    },
+    [projectId, refreshDocuments],
+  );
+
+  /** After the open document was archived/trashed: close it and open the
+   *  project's first remaining active document (if any). */
+  const replaceCurrentDocument = useCallback(async () => {
+    if (!projectId) return;
+    await closeCurrentDoc();
+    await loadDocsAndOpenFirst(projectId);
+  }, [projectId, closeCurrentDoc, loadDocsAndOpenFirst]);
+
+  const handleArchiveDocument = useCallback(
+    async (doc: DocumentInfo) => {
+      setManageBusy(true);
+      try {
+        await setDocumentArchived(doc.id, true);
+        if (doc.id === docId) await replaceCurrentDocument();
+        else await refreshDocuments(projectId);
+      } catch (e) {
+        console.error("[app] archive document failed:", e);
+        setOpenError(String(e));
+      } finally {
+        setManageBusy(false);
+      }
+    },
+    [docId, projectId, refreshDocuments, replaceCurrentDocument],
+  );
+
+  const handleRestoreDocument = useCallback(
+    async (id: string) => {
+      await setDocumentArchived(id, false).catch((e) => {
+        console.error("[app] restore document failed:", e);
+      });
+      await refreshDocuments(projectId);
+    },
+    [projectId, refreshDocuments],
+  );
+
+  const handleDeleteDocument = useCallback(
+    async (id: string) => {
+      setManageBusy(true);
+      try {
+        await trashDocument(id);
+        setConfirmDeleteDocId(null);
+        if (id === docId) await replaceCurrentDocument();
+        else await refreshDocuments(projectId);
+      } catch (e) {
+        console.error("[app] delete document failed:", e);
+        setOpenError(String(e));
+      } finally {
+        setManageBusy(false);
+      }
+    },
+    [docId, projectId, refreshDocuments, replaceCurrentDocument],
+  );
+
   // Focus-mode breathing dims only while typing, undims after a short idle.
   const handleActivity = useCallback(() => {
     setTyping(true);
@@ -172,9 +483,6 @@ function App() {
   }, []);
 
   // Flush pending writes before the window is allowed to close (TTD §3.1).
-  // React unmount alone is not a reliable close signal in Tauri: without
-  // this, typing and closing within the 400ms debounce window can lose
-  // the last edits. destroy() after a successful explicit close.
   useEffect(() => {
     if (!isTauri()) return;
     let unlisten: (() => void) | undefined;
@@ -185,18 +493,13 @@ function App() {
         try {
           await docRef.current?.flush();
         } catch (e) {
-          // flush() keeps the buffer and schedules a retry, but the user
-          // asked to close — surface loudly, then let them close anyway;
-          // the in-memory edits are still in doc_state history on disk
-          // from the last successful write.
           console.error("[app] flush on close failed:", e);
         }
         try {
           await getCurrentWindow().destroy();
         } catch (e) {
           // Never swallow this silently again (it hid the missing
-          // core:window:allow-destroy permission): if destroy fails the
-          // window stays open and the user must see why in devtools/log.
+          // core:window:allow-destroy permission).
           console.error("[app] closing window after flush failed:", e);
         }
       })
@@ -211,10 +514,9 @@ function App() {
     };
   }, []);
 
-  // Open the CRDT document — StrictMode-safe: cancel flag + destroy.
+  // Initial open — StrictMode-safe: cancel flag + destroy on cleanup.
   useEffect(() => {
     let cancelled = false;
-    let opened: OpenDoc | null = null;
     (async () => {
       try {
         // Plain browser/preview has no Tauri bridge — say so plainly instead
@@ -230,7 +532,13 @@ function App() {
         }
         const seed = await ensureSeedDocument();
         if (cancelled) return;
-        opened = await openDoc(seed.documentId, {
+        setProjects(await listProjects());
+        if (cancelled) return;
+        setProjectId(seed.projectId);
+        setSceneId(seed.sceneId);
+        setDocuments(await listDocuments(seed.projectId));
+        if (cancelled) return;
+        const opened = await openDoc(seed.documentId, {
           onSaveStatus: handleSaveStatus,
         });
         if (cancelled) {
@@ -239,7 +547,6 @@ function App() {
         }
         docRef.current = opened;
         setDocId(seed.documentId);
-        setSceneId(seed.sceneId);
         setDoc(opened);
       } catch (e) {
         console.error("[app] failed to open document:", e);
@@ -248,8 +555,9 @@ function App() {
     })();
     return () => {
       cancelled = true;
-      if (docRef.current === opened) docRef.current = null;
-      void opened?.destroy().catch((e) => {
+      const current = docRef.current;
+      docRef.current = null;
+      void current?.destroy().catch((e) => {
         console.error("[app] document destroy failed:", e);
       });
       setDoc(null);
@@ -259,9 +567,14 @@ function App() {
   // When typing, the UI breathes — chrome dims to 8% (only while typing).
   const breathing = focus && typing;
 
+  const smallAction =
+    "text-[10px] text-secondary transition-colors duration-200 hover:text-accent disabled:opacity-40";
+  const inputCls =
+    "min-w-0 flex-1 rounded border border-border bg-surface-highlight px-2 py-1.5 text-xs text-primary placeholder:text-secondary/60";
+
   return (
     <div className="flex h-full overflow-hidden bg-background text-primary">
-      {/* ── Left rail: document tree ─────────────────────────────────── */}
+      {/* ── Left rail: projects, views, documents, backups ─────────── */}
       <aside
         className="flex w-64 shrink-0 flex-col border-r border-border bg-surface transition-all duration-[600ms] ease-[cubic-bezier(0.16,1,0.3,1)]"
         style={{
@@ -274,8 +587,160 @@ function App() {
           <p className="text-[11px] tracking-[0.22em] text-secondary uppercase">
             Stories by Nj
           </p>
+          {currentProject && (
+            <p className="mt-1 truncate text-sm text-primary" title={currentProject.name}>
+              {currentProject.name}
+            </p>
+          )}
         </header>
-        <nav className="flex-1 overflow-y-auto p-3">
+
+        {/* Project switcher + actions */}
+        <div className="space-y-2 border-b border-border p-3">
+          <input
+            value={projectQuery}
+            onChange={(e) => setProjectQuery(e.target.value)}
+            placeholder="Search projects"
+            aria-label="Search projects"
+            className={`${inputCls} w-full`}
+          />
+          <div className="flex gap-2">
+            <select
+              value={projectId ?? ""}
+              onChange={(e) => {
+                if (e.target.value) void switchProject(e.target.value);
+              }}
+              disabled={manageBusy || projects.length === 0}
+              aria-label="Current project"
+              className="min-w-0 flex-1 rounded border border-border bg-surface-highlight px-2 py-1.5 text-xs text-primary disabled:opacity-40"
+            >
+              {filteredProjects.length === 0 && (
+                <option value="">No projects</option>
+              )}
+              {filteredProjects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={() => setCreatingProject((v) => !v)}
+              disabled={manageBusy}
+              title="New project"
+              aria-label="New project"
+              className="focus-ring shrink-0 rounded border border-border px-2.5 text-sm text-secondary transition-colors duration-200 hover:border-accent/50 hover:text-accent disabled:opacity-40"
+            >
+              +
+            </button>
+          </div>
+
+          {creatingProject && (
+            <div className="flex gap-2">
+              <input
+                autoFocus
+                value={newProjectName}
+                onChange={(e) => setNewProjectName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleCreateProject();
+                  if (e.key === "Escape") setCreatingProject(false);
+                }}
+                placeholder="Project name"
+                aria-label="New project name"
+                className={inputCls}
+              />
+              <button
+                onClick={() => void handleCreateProject()}
+                className="focus-ring shrink-0 rounded border border-accent/50 px-2 py-1 font-mono text-[10px] text-accent transition-colors duration-200 hover:bg-accent/10"
+              >
+                Create
+              </button>
+              <button
+                onClick={() => setCreatingProject(false)}
+                className={`focus-ring shrink-0 px-1 ${smallAction}`}
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
+          {projectId && !renamingProject && (
+            <div className="flex items-center gap-3">
+              <button
+                onClick={() => {
+                  setProjectNameDraft(currentProject?.name ?? "");
+                  setRenamingProject(true);
+                  setConfirmDeleteProject(false);
+                }}
+                disabled={manageBusy}
+                className={`focus-ring ${smallAction}`}
+              >
+                Rename
+              </button>
+              <button
+                onClick={() => void handleArchiveProject()}
+                disabled={manageBusy}
+                className={`focus-ring ${smallAction}`}
+              >
+                Archive
+              </button>
+              {confirmDeleteProject ? (
+                <>
+                  <span className="text-[10px] text-danger">Delete?</span>
+                  <button
+                    onClick={() => void handleDeleteProject()}
+                    disabled={manageBusy}
+                    className="focus-ring text-[10px] text-danger disabled:opacity-40"
+                  >
+                    Confirm
+                  </button>
+                  <button
+                    onClick={() => setConfirmDeleteProject(false)}
+                    className={`focus-ring ${smallAction}`}
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <button
+                  onClick={() => setConfirmDeleteProject(true)}
+                  disabled={manageBusy}
+                  className={`focus-ring ${smallAction}`}
+                >
+                  Delete
+                </button>
+              )}
+            </div>
+          )}
+
+          {renamingProject && projectId && (
+            <div className="flex gap-2">
+              <input
+                autoFocus
+                value={projectNameDraft}
+                onChange={(e) => setProjectNameDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void handleRenameProject();
+                  if (e.key === "Escape") setRenamingProject(false);
+                }}
+                aria-label="Project name"
+                className={inputCls}
+              />
+              <button
+                onClick={() => void handleRenameProject()}
+                className="focus-ring shrink-0 rounded border border-accent/50 px-2 py-1 font-mono text-[10px] text-accent transition-colors duration-200 hover:bg-accent/10"
+              >
+                Save
+              </button>
+              <button
+                onClick={() => setRenamingProject(false)}
+                className={`focus-ring shrink-0 px-1 ${smallAction}`}
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+        </div>
+
+        <nav className="p-3 pb-0">
           {(
             [
               { id: "write", label: "Draft" },
@@ -302,6 +767,205 @@ function App() {
             );
           })}
         </nav>
+
+        {/* Documents of the current project */}
+        <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3" data-lenis-prevent>
+          <p className="mt-2 mb-1 text-[10px] tracking-[0.18em] text-secondary uppercase">
+            Documents
+          </p>
+          {activeDocs.length === 0 && (
+            <p className="px-1 py-1 text-xs text-secondary/70">
+              No documents yet.
+            </p>
+          )}
+          {activeDocs.map((d) => {
+            const isCurrent = d.id === docId;
+            return (
+              <div
+                key={d.id}
+                className={`mb-1 rounded ${
+                  isCurrent ? "bg-surface-highlight" : ""
+                }`}
+              >
+                {renamingDocId === d.id ? (
+                  <div className="flex gap-2 p-1">
+                    <input
+                      autoFocus
+                      value={docTitleDraft}
+                      onChange={(e) => setDocTitleDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void handleRenameDocument(d.id);
+                        if (e.key === "Escape") setRenamingDocId(null);
+                      }}
+                      aria-label="Document title"
+                      className={inputCls}
+                    />
+                    <button
+                      onClick={() => void handleRenameDocument(d.id)}
+                      className="focus-ring shrink-0 rounded border border-accent/50 px-2 py-1 font-mono text-[10px] text-accent transition-colors duration-200 hover:bg-accent/10"
+                    >
+                      Save
+                    </button>
+                    <button
+                      onClick={() => setRenamingDocId(null)}
+                      className={`focus-ring shrink-0 px-1 ${smallAction}`}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    onClick={() => void handleOpenDocument(d.id)}
+                    disabled={manageBusy}
+                    aria-current={isCurrent ? "true" : undefined}
+                    className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors duration-200 disabled:opacity-40 ${
+                      isCurrent
+                        ? "text-primary"
+                        : "text-secondary hover:bg-surface-highlight hover:text-primary"
+                    }`}
+                  >
+                    <span className="truncate">{d.title}</span>
+                    <span className="shrink-0 font-mono text-[9px] text-secondary/70 uppercase">
+                      {d.type}
+                    </span>
+                  </button>
+                )}
+                {isCurrent && renamingDocId !== d.id && (
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 px-2 pb-1.5">
+                    <button
+                      onClick={() => {
+                        setDocTitleDraft(d.title);
+                        setRenamingDocId(d.id);
+                      }}
+                      disabled={manageBusy}
+                      className={`focus-ring ${smallAction}`}
+                    >
+                      Rename
+                    </button>
+                    <button
+                      onClick={() => void handleDuplicateDocument(d.id)}
+                      disabled={manageBusy}
+                      className={`focus-ring ${smallAction}`}
+                    >
+                      Duplicate
+                    </button>
+                    <button
+                      onClick={() => void handleMoveDocument(d.id, "up")}
+                      disabled={manageBusy}
+                      aria-label="Move document up"
+                      className={`focus-ring ${smallAction}`}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      onClick={() => void handleMoveDocument(d.id, "down")}
+                      disabled={manageBusy}
+                      aria-label="Move document down"
+                      className={`focus-ring ${smallAction}`}
+                    >
+                      ↓
+                    </button>
+                    <button
+                      onClick={() => void handleArchiveDocument(d)}
+                      disabled={manageBusy}
+                      className={`focus-ring ${smallAction}`}
+                    >
+                      Archive
+                    </button>
+                    {confirmDeleteDocId === d.id ? (
+                      <>
+                        <span className="text-[10px] text-danger">Delete?</span>
+                        <button
+                          onClick={() => void handleDeleteDocument(d.id)}
+                          disabled={manageBusy}
+                          className="focus-ring text-[10px] text-danger disabled:opacity-40"
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          onClick={() => setConfirmDeleteDocId(null)}
+                          className={`focus-ring ${smallAction}`}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        onClick={() => setConfirmDeleteDocId(d.id)}
+                        disabled={manageBusy}
+                        className={`focus-ring ${smallAction}`}
+                      >
+                        Delete
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          {/* Create document */}
+          <div className="mt-3 space-y-2 border-t border-border pt-3">
+            <input
+              value={newDocTitle}
+              onChange={(e) => setNewDocTitle(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void handleCreateDocument();
+              }}
+              placeholder="Document title"
+              aria-label="New document title"
+              className={`${inputCls} w-full`}
+            />
+            <div className="flex gap-2">
+              <select
+                value={newDocType}
+                onChange={(e) => setNewDocType(e.target.value as DocumentType)}
+                aria-label="Document type"
+                className="rounded border border-border bg-surface-highlight px-2 py-1.5 text-xs text-primary"
+              >
+                <option value="prose">Prose</option>
+                <option value="screenplay">Screenplay</option>
+                <option value="treatment">Treatment</option>
+              </select>
+              <button
+                onClick={() => void handleCreateDocument()}
+                disabled={!projectId || manageBusy}
+                className="focus-ring flex-1 rounded border border-border px-3 py-1.5 text-xs text-secondary transition-colors duration-200 hover:border-accent/50 hover:text-accent disabled:opacity-40"
+              >
+                New document
+              </button>
+            </div>
+            <p className="text-[10px] leading-relaxed text-secondary/60">
+              Screenplay and treatment use the writing editor for now; their
+              dedicated formats arrive in Stage 4.
+            </p>
+          </div>
+
+          {archivedDocs.length > 0 && (
+            <div className="mt-3 border-t border-border pt-3">
+              <p className="mb-1 text-[10px] tracking-[0.18em] text-secondary uppercase">
+                Archived
+              </p>
+              {archivedDocs.map((d) => (
+                <div
+                  key={d.id}
+                  className="flex items-center justify-between gap-2 px-2 py-1"
+                >
+                  <span className="truncate text-xs text-secondary/70 line-through">
+                    {d.title}
+                  </span>
+                  <button
+                    onClick={() => void handleRestoreDocument(d.id)}
+                    className={`focus-ring shrink-0 ${smallAction}`}
+                  >
+                    Restore
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
         <div className="border-t border-border p-3">
           <button
             onClick={() => void handleBackup()}
@@ -389,15 +1053,20 @@ function App() {
           className="flex items-center justify-between border-b border-border px-6 py-3 transition-opacity duration-[600ms]"
           style={{ opacity: breathing ? 0.08 : 1 }}
         >
-          <div className="flex items-center gap-3">
+          <div className="flex min-w-0 items-center gap-3">
             <span
-              className={`h-2 w-2 rounded-full ${
+              className={`h-2 w-2 shrink-0 rounded-full ${
                 saveStatus === "error" ? "bg-danger" : "bg-accent"
               }`}
             />
-            <span className="font-mono text-xs text-secondary">
+            <span className="shrink-0 font-mono text-xs text-secondary">
               {focus ? "FOCUS" : "EDIT"}
             </span>
+            {currentDocument && (
+              <span className="truncate text-xs text-secondary" title={currentDocument.title}>
+                {currentDocument.title}
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-3">
             {/* Save state (TTD §3.1): visible, honest, retryable on failure. */}
@@ -443,6 +1112,10 @@ function App() {
                   onChange={setChars}
                   onActivity={handleActivity}
                 />
+              ) : projectId && documents.length === 0 ? (
+                <p className="text-secondary">
+                  No documents in this project yet — create one in the sidebar.
+                </p>
               ) : (
                 <p className="text-secondary">Opening document…</p>
               )}
