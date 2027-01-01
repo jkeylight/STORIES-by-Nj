@@ -396,8 +396,15 @@ export function ensureAutoBackup(): Promise<BackupInfo | null> {
 }
 
 async function doAutoBackup(): Promise<BackupInfo | null> {
+  // Only timestamped backups count: other .db files in the folder (e.g. a
+  // manually copied "stories-before-restore.db") sort first but have no
+  // time, and must not force a new automatic backup on every launch.
   const backups = await listBackups();
-  const newest = backups[0] ? backupTime(backups[0].name) : null;
+  let newest: Date | null = null;
+  for (const b of backups) {
+    const t = backupTime(b.name);
+    if (t && (!newest || t > newest)) newest = t;
+  }
   if (newest && Date.now() - newest.getTime() < AUTO_BACKUP_INTERVAL_MS) {
     return null;
   }
