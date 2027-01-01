@@ -7,6 +7,14 @@ import type * as Y from "yjs";
 import { Search } from "@/lib/searchExtension";
 import { EditorToolbar, FindReplacePanel } from "./EditorToolbar";
 
+/** One heading in the document outline (sidebar navigation). */
+export interface OutlineItem {
+  level: number;
+  text: string;
+  /** ProseMirror position just inside the heading node. */
+  pos: number;
+}
+
 interface EditorProps {
   /** The Y.Doc opened by crdt.ts — Collaboration binds directly to it. */
   ydoc: Y.Doc;
@@ -15,13 +23,17 @@ interface EditorProps {
   /** Fires only on transactions that change the document (real typing);
    *  drives focus-mode breathing, which must dim only while typing. */
   onActivity?: () => void;
+  /** Fires when the heading outline changes; drives sidebar navigation. */
+  onOutline?: (items: OutlineItem[]) => void;
+  /** Receives a jump-to-position function for outline clicks (null on unmount). */
+  onRegisterJump?: (fn: ((pos: number) => void) | null) => void;
 }
 
 /**
  * The writing surface. The Yjs fragment is the single source of truth —
  * no `content` prop, no local history.
  */
-export function Editor({ ydoc, onChange, onActivity }: EditorProps) {
+export function Editor({ ydoc, onChange, onActivity, onOutline, onRegisterJump }: EditorProps) {
   const [spellcheckOn, setSpellcheckOn] = useState(true);
   const [findOpen, setFindOpen] = useState(false);
 
@@ -78,6 +90,48 @@ export function Editor({ ydoc, onChange, onActivity }: EditorProps) {
       editor.off("update", reportActivity);
     };
   }, [editor, onActivity]);
+
+  // Heading outline for sidebar navigation. Reported from an effect (same
+  // render-phase reason as the counts); only fires when the list changes.
+  useEffect(() => {
+    if (!editor || !onOutline) return;
+    let last = "";
+    const report = () => {
+      const items: OutlineItem[] = [];
+      editor.state.doc.descendants((node, pos) => {
+        if (node.type.name === "heading") {
+          const text = node.textContent.trim();
+          items.push({
+            level: Number(node.attrs.level ?? 1),
+            text: text || "(empty heading)",
+            pos: pos + 1,
+          });
+          return false;
+        }
+        return true;
+      });
+      const key = JSON.stringify(items);
+      if (key !== last) {
+        last = key;
+        onOutline(items);
+      }
+    };
+    report();
+    editor.on("update", report);
+    return () => {
+      editor.off("update", report);
+    };
+  }, [editor, onOutline]);
+
+  // Outline clicks: App registers here to get a jump function bound to this
+  // editor instance; cleared on unmount so stale editors are never called.
+  useEffect(() => {
+    if (!editor || !onRegisterJump) return;
+    onRegisterJump((pos) => {
+      editor.chain().setTextSelection(pos).scrollIntoView().run();
+    });
+    return () => onRegisterJump(null);
+  }, [editor, onRegisterJump]);
 
   // Ctrl+F / Ctrl+H inside the editor toggles find & replace.
   useEffect(() => {

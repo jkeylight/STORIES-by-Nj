@@ -110,6 +110,7 @@
 @layer components {
   .editor-surface {
     @apply font-serif text-primary;
+    font-size: var(--editor-font-size, 1.125rem);
     caret-color: var(--color-accent);
   }
   .editor-surface:focus,
@@ -117,7 +118,8 @@
     outline: none;
   }
   .editor-surface p {
-    @apply my-3 leading-relaxed;
+    @apply my-3;
+    line-height: var(--editor-line-height, 1.625);
   }
   .editor-surface h1 {
     @apply font-sans text-3xl font-semibold mt-8 mb-4;

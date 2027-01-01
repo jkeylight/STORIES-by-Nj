@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useLenis } from "./lib/lenis";
@@ -39,7 +39,8 @@ import {
   type ProjectInfo,
 } from "./lib/db";
 import { openDoc, type OpenDoc, type SaveStatus } from "./lib/crdt";
-import { Editor } from "./components/Editor";
+import { Editor, type OutlineItem } from "./components/Editor";
+import { SlidersHorizontal } from "lucide-react";
 import { StoryboardGrid } from "./components/storyboard/StoryboardGrid";
 
 type View = "write" | "board";
@@ -50,6 +51,19 @@ const SAVE_STATUS_LABEL: Record<SaveStatus, string> = {
   saving: "Saving…",
   error: "Save failed",
 };
+
+// Stage 2 slice 2a: editor appearance settings (persisted locally).
+interface EditorSettings {
+  width: string; // "46" | "66" | "84" | "full" (ch units unless "full")
+  fontSize: string; // px
+  lineHeight: string; // unitless multiplier
+}
+const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
+  width: "66",
+  fontSize: "18",
+  lineHeight: "1.625",
+};
+const EDITOR_SETTINGS_KEY = "storiesby.nj.editorSettings";
 
 /**
  * Director's Viewfinder — Stage 0 reliability + Stage 1 projects/documents.
@@ -68,6 +82,42 @@ function App() {
   const [focus, setFocus] = useState(false);
   const [view, setView] = useState<View>("write");
   const [stats, setStats] = useState({ words: 0, chars: 0 });
+  const [editorSettings, setEditorSettings] = useState<EditorSettings>(() => {
+    try {
+      const raw = localStorage.getItem(EDITOR_SETTINGS_KEY);
+      if (raw) {
+        return {
+          ...DEFAULT_EDITOR_SETTINGS,
+          ...(JSON.parse(raw) as Partial<EditorSettings>),
+        };
+      }
+    } catch {
+      /* first run or storage unavailable */
+    }
+    return DEFAULT_EDITOR_SETTINGS;
+  });
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [outlineItems, setOutlineItems] = useState<OutlineItem[]>([]);
+  const jumpRef = useRef<((pos: number) => void) | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(EDITOR_SETTINGS_KEY, JSON.stringify(editorSettings));
+    } catch {
+      /* storage unavailable — settings just won't persist */
+    }
+  }, [editorSettings]);
+
+  const handleOutline = useCallback(
+    (items: OutlineItem[]) => setOutlineItems(items),
+    [],
+  );
+  const handleRegisterJump = useCallback(
+    (fn: ((pos: number) => void) | null) => {
+      jumpRef.current = fn;
+    },
+    [],
+  );
   const [typing, setTyping] = useState(false);
   const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [doc, setDoc] = useState<OpenDoc | null>(null);
@@ -235,6 +285,7 @@ function App() {
     setDoc(null);
     setDocId(null);
     setStats({ words: 0, chars: 0 });
+    setOutlineItems([]);
     if (current) {
       await current.destroy().catch((e) => {
         console.error("[app] closing document failed:", e);
@@ -1339,6 +1390,26 @@ function App() {
             </p>
           </div>
 
+          {outlineItems.length > 0 && (
+            <div className="mt-3 border-t border-border pt-3">
+              <p className="mb-1 text-[10px] tracking-[0.18em] text-secondary uppercase">
+                Outline
+              </p>
+              {outlineItems.map((h, i) => (
+                <button
+                  key={`${h.pos}-${i}`}
+                  onClick={() => jumpRef.current?.(h.pos)}
+                  title={h.text}
+                  className={`focus-ring block w-full truncate rounded px-2 py-1 text-left text-xs text-secondary transition-colors duration-200 hover:bg-surface-highlight hover:text-primary ${
+                    h.level === 2 ? "pl-4" : h.level >= 3 ? "pl-6" : ""
+                  }`}
+                >
+                  {h.text}
+                </button>
+              ))}
+            </div>
+          )}
+
           {archivedDocs.length > 0 && (
             <div className="mt-3 border-t border-border pt-3">
               <p className="mb-1 text-[10px] tracking-[0.18em] text-secondary uppercase">
@@ -1541,6 +1612,81 @@ function App() {
                 Retry save
               </button>
             )}
+            <div className="relative">
+              <button
+                onClick={() => setSettingsOpen((o) => !o)}
+                aria-haspopup="true"
+                aria-expanded={settingsOpen}
+                title="Editor settings: width, text size, line spacing"
+                className="focus-ring flex items-center gap-1.5 rounded border border-border px-3 py-1.5 text-xs text-secondary transition-colors duration-200 hover:border-accent/50 hover:text-accent"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                Settings
+              </button>
+              {settingsOpen && (
+                <>
+                  <button
+                    aria-hidden="true"
+                    tabIndex={-1}
+                    onClick={() => setSettingsOpen(false)}
+                    className="fixed inset-0 z-20 cursor-default"
+                  />
+                  <div className="absolute top-full right-0 z-30 mt-2 w-60 rounded border border-border bg-surface p-3 shadow-xl">
+                    <label className="mb-1 block text-[10px] tracking-[0.14em] text-secondary uppercase">
+                      Page width
+                    </label>
+                    <select
+                      value={editorSettings.width}
+                      onChange={(e) =>
+                        setEditorSettings((s) => ({ ...s, width: e.target.value }))
+                      }
+                      className={`${inputCls} mb-3 w-full`}
+                      aria-label="Page width"
+                    >
+                      <option value="46">Compact</option>
+                      <option value="66">Standard</option>
+                      <option value="84">Wide</option>
+                      <option value="full">Full width</option>
+                    </select>
+                    <label className="mb-1 block text-[10px] tracking-[0.14em] text-secondary uppercase">
+                      Text size
+                    </label>
+                    <select
+                      value={editorSettings.fontSize}
+                      onChange={(e) =>
+                        setEditorSettings((s) => ({ ...s, fontSize: e.target.value }))
+                      }
+                      className={`${inputCls} mb-3 w-full`}
+                      aria-label="Text size"
+                    >
+                      <option value="16">Small</option>
+                      <option value="18">Standard</option>
+                      <option value="20">Large</option>
+                      <option value="22">Extra large</option>
+                    </select>
+                    <label className="mb-1 block text-[10px] tracking-[0.14em] text-secondary uppercase">
+                      Line spacing
+                    </label>
+                    <select
+                      value={editorSettings.lineHeight}
+                      onChange={(e) =>
+                        setEditorSettings((s) => ({ ...s, lineHeight: e.target.value }))
+                      }
+                      className={`${inputCls} w-full`}
+                      aria-label="Line spacing"
+                    >
+                      <option value="1.5">Compact</option>
+                      <option value="1.625">Standard</option>
+                      <option value="1.8">Relaxed</option>
+                      <option value="2.1">Spacious</option>
+                    </select>
+                    <p className="mt-3 text-[10px] leading-relaxed text-secondary/70">
+                      Saved automatically on this PC.
+                    </p>
+                  </div>
+                </>
+              )}
+            </div>
             <button
               onClick={() => setFocus((f) => !f)}
               className="focus-ring rounded border border-border px-3 py-1.5 text-xs text-secondary transition-colors duration-200 hover:border-accent/50 hover:text-accent"
@@ -1554,7 +1700,19 @@ function App() {
           /* Measure locks to ~66ch — the constraint that makes focus feel
              right. data-lenis-prevent: wheel events here scroll natively. */
           <div className="flex-1 overflow-y-auto" data-lenis-prevent>
-            <div className="mx-auto my-16 w-full max-w-[66ch] px-6 text-lg">
+            <div
+            className="mx-auto my-16 w-full px-6"
+            style={
+              {
+                maxWidth:
+                  editorSettings.width === "full"
+                    ? undefined
+                    : `${editorSettings.width}ch`,
+                "--editor-font-size": `${editorSettings.fontSize}px`,
+                "--editor-line-height": editorSettings.lineHeight,
+              } as CSSProperties
+            }
+          >
               {openError ? (
                 <p className="font-mono text-sm text-danger">
                   Failed to open document: {openError}
@@ -1565,6 +1723,8 @@ function App() {
                   ydoc={doc.ydoc}
                   onChange={(words, chars) => setStats({ words, chars })}
                   onActivity={handleActivity}
+                  onOutline={handleOutline}
+                  onRegisterJump={handleRegisterJump}
                 />
               ) : projectId && documents.length === 0 ? (
                 <p className="text-secondary">
