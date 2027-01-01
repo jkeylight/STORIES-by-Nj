@@ -1,32 +1,104 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useLenis } from "./lib/lenis";
-import { ensureSeedDocument } from "./lib/db";
-import { openDoc, type OpenDoc } from "./lib/crdt";
+import { createBackup, ensureSeedDocument } from "./lib/db";
+import { openDoc, type OpenDoc, type SaveStatus } from "./lib/crdt";
 import { Editor } from "./components/Editor";
 import { StoryboardGrid } from "./components/storyboard/StoryboardGrid";
 
 type View = "write" | "board";
 
+const SAVE_STATUS_LABEL: Record<SaveStatus, string> = {
+  saved: "Saved",
+  unsaved: "Unsaved changes",
+  saving: "Saving…",
+  error: "Save failed",
+};
+
 /**
- * Director's Viewfinder — Phase 1 shell.
+ * Director's Viewfinder — Phase 1 shell + Stage 0 save reliability.
  *
  * Load-bearing pieces:
  *   1. Lenis mounts once and tears down cleanly (StrictMode-safe)
  *   2. Tailwind v4 theme tokens resolve (background/surface/accent/…)
- *   3. Focus mode animates without layout thrash
+ *   3. Focus mode dims chrome only while actively typing (Stage 0 fix:
+ *      previously `chars > 0` kept it dimmed forever once text existed)
  *   4. CRDT document opens from SQLite and persists through kills (S1 gate)
+ *   5. Save status is visible and failures are retryable — the UI never
+ *      reports "Saved" before the write resolves (TTD §3.1)
+ *   6. Window close flushes pending writes before allowing close
  */
 function App() {
-  const lenis = useLenis();
+  useLenis();
   const [focus, setFocus] = useState(false);
   const [view, setView] = useState<View>("write");
   const [chars, setChars] = useState(0);
+  const [typing, setTyping] = useState(false);
+  const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [doc, setDoc] = useState<OpenDoc | null>(null);
+  const docRef = useRef<OpenDoc | null>(null);
   const [docId, setDocId] = useState<string | null>(null);
   const [sceneId, setSceneId] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>("saved");
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [backupMsg, setBackupMsg] = useState<string | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
 
-  // Esc exits focus mode; edge-hover re-enters
+  // Status callbacks arrive from Yjs update events / flush timers, which can
+  // fire while Editor syncs during a render pass (the session-(b) bug).
+  // Deferring to a microtask keeps setState out of the render phase.
+  const handleSaveStatus = useCallback(
+    (next: SaveStatus, error?: string) => {
+      queueMicrotask(() => {
+        setSaveStatus(next);
+        setSaveError(next === "error" ? error ?? "Unknown error" : null);
+      });
+    },
+    [],
+  );
+
+  const handleRetrySave = useCallback(() => {
+    void docRef.current?.flush().catch((e) => {
+      console.error("[app] manual save retry failed:", e);
+    });
+  }, []);
+
+  // Manual whole-database backup (TTD §3.3). Automatic scheduling and the
+  // in-app restore flow (needs an app-restart swap) are tracked in CDD.
+  const handleBackup = useCallback(async () => {
+    if (!isTauri()) {
+      setBackupMsg("Backups only work inside the desktop app, not a browser.");
+      return;
+    }
+    setBackupBusy(true);
+    setBackupMsg(null);
+    try {
+      const backup = await createBackup();
+      setBackupMsg(`Backup created: ${backup.name}`);
+    } catch (e) {
+      console.error("[app] backup failed:", e);
+      setBackupMsg(`Backup failed: ${String(e)}`);
+    } finally {
+      setBackupBusy(false);
+    }
+  }, []);
+
+  // Focus-mode breathing dims only while typing, undims after a short idle.
+  const handleActivity = useCallback(() => {
+    setTyping(true);
+    if (typingTimer.current) clearTimeout(typingTimer.current);
+    typingTimer.current = setTimeout(() => setTyping(false), 2500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (typingTimer.current) clearTimeout(typingTimer.current);
+    };
+  }, []);
+
+  // Esc exits focus mode
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (e.key === "Escape") setFocus(false);
@@ -35,19 +107,70 @@ function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // Flush pending writes before the window is allowed to close (TTD §3.1).
+  // React unmount alone is not a reliable close signal in Tauri: without
+  // this, typing and closing within the 400ms debounce window can lose
+  // the last edits. destroy() after a successful explicit close.
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    getCurrentWindow()
+      .onCloseRequested(async (event) => {
+        event.preventDefault();
+        try {
+          await docRef.current?.flush();
+        } catch (e) {
+          // flush() keeps the buffer and schedules a retry, but the user
+          // asked to close — surface loudly, then let them close anyway;
+          // the in-memory edits are still in doc_state history on disk
+          // from the last successful write.
+          console.error("[app] flush on close failed:", e);
+        }
+        try {
+          await getCurrentWindow().destroy();
+        } catch {
+          // Window already gone — nothing left to do.
+        }
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch((e) => console.error("[app] close handler failed:", e));
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
   // Open the CRDT document — StrictMode-safe: cancel flag + destroy.
   useEffect(() => {
     let cancelled = false;
     let opened: OpenDoc | null = null;
     (async () => {
       try {
+        // Plain browser/preview has no Tauri bridge — say so plainly instead
+        // of surfacing plugin-sql's "reading 'invoke'" TypeError.
+        if (!isTauri()) {
+          if (!cancelled) {
+            setOpenError(
+              "This page is running in a web browser, not the desktop app. " +
+                "Close it, run `npm run tauri -- dev` in the project folder, and use the app window that opens.",
+            );
+          }
+          return;
+        }
         const seed = await ensureSeedDocument();
         if (cancelled) return;
-        opened = await openDoc(seed.documentId);
+        opened = await openDoc(seed.documentId, {
+          onSaveStatus: handleSaveStatus,
+        });
         if (cancelled) {
           await opened.destroy();
           return;
         }
+        docRef.current = opened;
         setDocId(seed.documentId);
         setSceneId(seed.sceneId);
         setDoc(opened);
@@ -58,13 +181,16 @@ function App() {
     })();
     return () => {
       cancelled = true;
-      void opened?.destroy();
+      if (docRef.current === opened) docRef.current = null;
+      void opened?.destroy().catch((e) => {
+        console.error("[app] document destroy failed:", e);
+      });
       setDoc(null);
     };
-  }, []);
+  }, [handleSaveStatus]);
 
-  // When typing, the UI breathes — chrome dims to 8%
-  const breathing = focus && chars > 0;
+  // When typing, the UI breathes — chrome dims to 8% (only while typing).
+  const breathing = focus && typing;
 
   return (
     <div className="flex h-full overflow-hidden bg-background text-primary">
@@ -81,24 +207,19 @@ function App() {
           <p className="text-[11px] tracking-[0.22em] text-secondary uppercase">
             Stories by Nj
           </p>
-          <p className="mt-1 font-mono text-xs text-accent">v0.3.0</p>
         </header>
         <nav className="flex-1 overflow-y-auto p-3">
           {(
             [
               { id: "write", label: "Draft" },
               { id: "board", label: "Storyboard" },
-              { id: "treatments", label: "Treatments" },
-              { id: "screenplays", label: "Screenplays" },
-              { id: "research", label: "Research" },
             ] as const
           ).map((item, i) => {
-            const isView = item.id === "write" || item.id === "board";
             const active = item.id === view;
             return (
               <button
                 key={item.id}
-                onClick={isView ? () => setView(item.id) : undefined}
+                onClick={() => setView(item.id)}
                 aria-current={active ? "page" : undefined}
                 className={`mb-1 w-full rounded px-3 py-2 text-left text-sm transition-colors duration-200 ${
                   active
@@ -114,6 +235,27 @@ function App() {
             );
           })}
         </nav>
+        <div className="border-t border-border p-3">
+          <button
+            onClick={() => void handleBackup()}
+            disabled={backupBusy}
+            className="focus-ring w-full rounded border border-border px-3 py-2 text-left text-xs text-secondary transition-colors duration-200 hover:border-accent/50 hover:text-accent disabled:opacity-40"
+          >
+            {backupBusy ? "Backing up…" : "Back up database"}
+          </button>
+          {backupMsg && (
+            <p
+              role="status"
+              className={`mt-2 font-mono text-[10px] leading-relaxed ${
+                backupMsg.startsWith("Backup failed")
+                  ? "text-danger"
+                  : "text-secondary"
+              }`}
+            >
+              {backupMsg}
+            </p>
+          )}
+        </div>
       </aside>
 
       {/* ── Center: writing surface ──────────────────────────────────── */}
@@ -123,12 +265,34 @@ function App() {
           style={{ opacity: breathing ? 0.08 : 1 }}
         >
           <div className="flex items-center gap-3">
-            <span className="h-2 w-2 rounded-full bg-accent" />
+            <span
+              className={`h-2 w-2 rounded-full ${
+                saveStatus === "error" ? "bg-danger" : "bg-accent"
+              }`}
+            />
             <span className="font-mono text-xs text-secondary">
-              {focus ? "FOCUS" : "EDIT"} · 2.39:1
+              {focus ? "FOCUS" : "EDIT"}
             </span>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-3">
+            {/* Save state (TTD §3.1): visible, honest, retryable on failure. */}
+            <span
+              role="status"
+              title={saveStatus === "error" && saveError ? saveError : undefined}
+              className={`font-mono text-[11px] ${
+                saveStatus === "error" ? "text-danger" : "text-secondary"
+              }`}
+            >
+              {SAVE_STATUS_LABEL[saveStatus]}
+            </span>
+            {saveStatus === "error" && (
+              <button
+                onClick={handleRetrySave}
+                className="focus-ring rounded border border-danger/50 px-3 py-1.5 text-xs text-danger transition-colors duration-200 hover:bg-danger/10"
+              >
+                Retry save
+              </button>
+            )}
             <button
               onClick={() => setFocus((f) => !f)}
               className="focus-ring rounded border border-border px-3 py-1.5 text-xs text-secondary transition-colors duration-200 hover:border-accent/50 hover:text-accent"
@@ -152,6 +316,7 @@ function App() {
                   key={docId ?? "doc"}
                   ydoc={doc.ydoc}
                   onChange={setChars}
+                  onActivity={handleActivity}
                 />
               ) : (
                 <p className="text-secondary">Opening document…</p>
@@ -169,44 +334,16 @@ function App() {
           style={{ opacity: breathing ? 0.08 : 1 }}
         >
           <span>{chars} chars</span>
-          <span>{lenis ? "lenis · autoRaf" : "lenis · initializing"}</span>
-          <span>60fps target</span>
+          <span
+            className={saveStatus === "error" ? "text-danger" : undefined}
+            title={saveStatus === "error" && saveError ? saveError : undefined}
+          >
+            {SAVE_STATUS_LABEL[saveStatus]}
+            {saveStatus === "error" && saveError ? ` — ${saveError}` : ""}
+          </span>
+          <span>Offline · SQLite</span>
         </footer>
       </main>
-
-      {/* ── Right rail: contextual research ──────────────────────────── */}
-      <aside
-        className="flex w-72 shrink-0 flex-col border-l border-border bg-surface transition-all duration-[600ms] ease-[cubic-bezier(0.16,1,0.3,1)]"
-        style={{
-          marginRight: focus ? "-18rem" : 0,
-          opacity: focus ? 0 : 1,
-        }}
-        aria-hidden={focus}
-      >
-        <header className="border-b border-border px-5 py-4">
-          <p className="text-[11px] tracking-[0.22em] text-secondary uppercase">
-            Reference
-          </p>
-        </header>
-        <div className="flex-1 space-y-3 p-4">
-          {[
-            { k: "Lens", v: "35mm · T1.4" },
-            { k: "Movement", v: "Slow dolly in" },
-            { k: "Light", v: "Chiaroscuro" },
-            { k: "Audio", v: "Room tone, distant bell" },
-          ].map(({ k, v }) => (
-            <div
-              key={k}
-              className="rounded border border-border bg-surface-highlight/60 p-3"
-            >
-              <p className="text-[10px] tracking-[0.18em] text-secondary uppercase">
-                {k}
-              </p>
-              <p className="mt-1 font-mono text-sm text-primary">{v}</p>
-            </div>
-          ))}
-        </div>
-      </aside>
     </div>
   );
 }

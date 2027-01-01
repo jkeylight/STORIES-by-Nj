@@ -13,12 +13,27 @@
 //   Zero base64 (project rule). Future size lever if profiling ever demands
 //   it: write via hex literal `X'…'` for native BLOB storage (2x smaller
 //   than JSON-array text) — same reader, since fromParam() accepts both.
+import { isTauri } from "@tauri-apps/api/core";
 import Database from "@tauri-apps/plugin-sql";
+import { mkdir, readDir } from "@tauri-apps/plugin-fs";
+import { appDataDir, join } from "@tauri-apps/api/path";
 
 let dbPromise: Promise<Database> | null = null;
 
 /** Singleton connection — one pool per app, never one per call site. */
 export function getDb(): Promise<Database> {
+  // Outside the desktop app (plain browser / preview) there is no Tauri IPC
+  // bridge, and plugin-sql dies with a cryptic
+  // "Cannot read properties of undefined (reading 'invoke')".
+  // Fail with a sentence a human can act on instead.
+  if (!isTauri()) {
+    return Promise.reject(
+      new Error(
+        "The database only works inside the Stories by Nj desktop app, " +
+          "not in a web browser. Run `npm run tauri -- dev` and use the app window.",
+      ),
+    );
+  }
   if (!dbPromise) dbPromise = Database.load("sqlite:stories.db");
   return dbPromise;
 }
@@ -193,4 +208,153 @@ export async function appendUpdate(
      WHERE document_id = ?`,
     [documentId, toParam(update), origin, documentId],
   );
+}
+
+// ── Compaction & snapshots (Stage 0, TTD §3.4 / §8) ─────────────────────────
+
+export interface UpdateStats {
+  count: number;
+  /** Approximate stored size. Blobs written by plugin-sql land as JSON
+   *  array TEXT, so LENGTH() counts characters (~bytes) of that encoding. */
+  bytes: number;
+}
+
+export async function getUpdateStats(
+  documentId: string,
+): Promise<UpdateStats> {
+  const db = await getDb();
+  const rows = await db.select<{ count: number; bytes: number }[]>(
+    `SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH("update")), 0) AS bytes
+     FROM doc_updates WHERE document_id = ?`,
+    [documentId],
+  );
+  return {
+    count: Number(rows[0]?.count ?? 0),
+    bytes: Number(rows[0]?.bytes ?? 0),
+  };
+}
+
+export async function getMaxSeq(documentId: string): Promise<number> {
+  const db = await getDb();
+  const rows = await db.select<{ seq: number }[]>(
+    "SELECT COALESCE(MAX(seq), 0) AS seq FROM doc_updates WHERE document_id = ?",
+    [documentId],
+  );
+  return Number(rows[0]?.seq ?? 0);
+}
+
+/** Named snapshot row — the compaction safety copy and (later) the
+ *  version-history timeline's named drafts. */
+export async function createSnapshot(
+  documentId: string,
+  label: string,
+  update: Uint8Array,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `INSERT INTO snapshots (id, document_id, label, "update")
+     VALUES (?, ?, ?, ?)`,
+    [uuid(), documentId, label, toParam(update)],
+  );
+}
+
+/** Deletes log rows the caller has already snapshotted. Returns rows removed. */
+export async function pruneUpdatesUpTo(
+  documentId: string,
+  maxSeq: number,
+): Promise<number> {
+  const db = await getDb();
+  const result = await db.execute(
+    'DELETE FROM doc_updates WHERE document_id = ? AND seq <= ?',
+    [documentId, maxSeq],
+  );
+  return result.rowsAffected;
+}
+
+export interface SnapshotInfo {
+  id: string;
+  label: string;
+  createdAt: string;
+  bytes: number;
+}
+
+export async function listSnapshots(
+  documentId: string,
+): Promise<SnapshotInfo[]> {
+  const db = await getDb();
+  const rows = await db.select<
+    { id: string; label: string; created_at: string; bytes: number }[]
+  >(
+    `SELECT id, label, created_at, LENGTH("update") AS bytes
+     FROM snapshots WHERE document_id = ? ORDER BY created_at DESC`,
+    [documentId],
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    label: r.label,
+    createdAt: r.created_at,
+    bytes: Number(r.bytes),
+  }));
+}
+
+// ── Backups (Stage 0, TTD §3.3) ─────────────────────────────────────────────
+// Backups are whole-database file copies, deliberately SEPARATE from version
+// history (doc_updates/snapshots). Creation uses SQLite `VACUUM INTO`, which
+// writes a transactionally consistent copy without closing the live pool.
+// Restore is a manual file swap while the app is closed (documented in
+// BUILD-AND-HOW-TO.md) until an in-app restart-based restore lands —
+// replacing stories.db under the running sqlx pool is not safe.
+
+export interface BackupInfo {
+  name: string;
+  path: string;
+}
+
+async function backupsDir(): Promise<string> {
+  return join(await appDataDir(), "backups");
+}
+
+/** Creates a timestamped, consistent whole-DB backup under $APPDATA/backups. */
+export async function createBackup(): Promise<BackupInfo> {
+  const db = await getDb();
+  const dir = await backupsDir();
+  await mkdir(dir, { recursive: true });
+  // Colons/dots are illegal or awkward in Windows filenames — flatten them.
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const name = `stories-${stamp}.db`;
+  const path = await join(dir, name);
+  // VACUUM INTO takes a string literal, not a bound parameter; the path is
+  // app-generated (timestamped, under AppData), quotes escaped defensively.
+  const escaped = path.replace(/'/g, "''");
+  await db.execute(`VACUUM INTO '${escaped}'`);
+  return { name, path };
+}
+
+/** Lists backups newest-first. A missing backups dir (first run) is []. */
+export async function listBackups(): Promise<BackupInfo[]> {
+  try {
+    const dir = await backupsDir();
+    const entries = await readDir(dir);
+    const backups: BackupInfo[] = [];
+    for (const entry of entries) {
+      if (entry.name && entry.name.endsWith(".db")) {
+        backups.push({
+          name: entry.name,
+          path: await join(dir, entry.name),
+        });
+      }
+    }
+    return backups.sort((a, b) => b.name.localeCompare(a.name));
+  } catch {
+    return [];
+  }
+}
+
+/** SQLite integrity check — 'ok' on a healthy database. */
+export async function checkIntegrity(): Promise<string> {
+  const db = await getDb();
+  const rows = await db.select<{ integrity_check: string }[]>(
+    "PRAGMA integrity_check",
+  );
+  return rows[0]?.integrity_check ?? "unknown";
 }

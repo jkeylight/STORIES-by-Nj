@@ -8,15 +8,18 @@ import type * as Y from "yjs";
 interface EditorProps {
   /** The Y.Doc opened by crdt.ts — Collaboration binds directly to it. */
   ydoc: Y.Doc;
-  /** Fires on every edit; drives focus-mode breathing + footer count. */
+  /** Fires on every edit; drives the footer character count. */
   onChange?: (chars: number) => void;
+  /** Fires only on transactions that change the document (real typing);
+   *  drives focus-mode breathing, which must dim only while typing. */
+  onActivity?: () => void;
 }
 
 /**
  * The writing surface. The Yjs fragment is the single source of truth —
  * no `content` prop, no local history.
  */
-export function Editor({ ydoc, onChange }: EditorProps) {
+export function Editor({ ydoc, onChange, onActivity }: EditorProps) {
   const editor = useEditor({
     extensions: [
       // undoRedo OFF — ratified: StarterKit history corrupts undo under Yjs.
@@ -51,6 +54,20 @@ export function Editor({ ydoc, onChange }: EditorProps) {
       editor.off("update", report);
     };
   }, [editor, onChange]);
+
+  // Typing activity for focus-mode breathing. Subscribed from an effect for
+  // the same render-phase reason as the character count above, and gated on
+  // docChanged so selection moves / cursor placement don't count as typing.
+  useEffect(() => {
+    if (!editor || !onActivity) return;
+    const reportActivity = ({ transaction }: { transaction: { docChanged: boolean } }) => {
+      if (transaction.docChanged) onActivity();
+    };
+    editor.on("update", reportActivity);
+    return () => {
+      editor.off("update", reportActivity);
+    };
+  }, [editor, onActivity]);
 
   return <EditorContent editor={editor} />;
 }

@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import { readFile, BaseDirectory } from "@tauri-apps/plugin-fs";
 
 // Zero base64 (project rule): bytes go file -> Blob -> Object URL, and the
@@ -31,7 +32,9 @@ export function useLocalImage(relativePath: string | null) {
   const [imageUrl, setImageUrl] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!relativePath) {
+    if (!relativePath || !isTauri()) {
+      // No Tauri fs bridge in a plain browser — treat as "no image"
+      // instead of a cryptic invoke error in the console.
       setImageUrl(null);
       return;
     }

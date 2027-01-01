@@ -5,6 +5,7 @@ import { StoryboardFrame } from "./StoryboardFrame";
 import { AspectRatioToggle } from "./AspectRatioToggle";
 import { ASPECT_RATIOS, type AspectRatioKey } from "@/lib/storyboard/constants";
 import { useShots } from "@/hooks/useShots";
+import { prefersReducedMotion } from "@/lib/motion";
 
 gsap.registerPlugin(Flip);
 
@@ -39,6 +40,9 @@ export function StoryboardGrid({ sceneId }: StoryboardGridProps) {
     const state = pendingFlip.current;
     if (!state) return;
     pendingFlip.current = null;
+    // Reduced motion: layout still changes instantly, just without the tween
+    // (the CSS kill-switch in index.css cannot cover GSAP — TTD §3.6).
+    if (prefersReducedMotion()) return;
     Flip.from(state, {
       duration: 0.7,
       ease: "power3.inOut",

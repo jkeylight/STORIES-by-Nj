@@ -4,6 +4,7 @@ import { cn } from "@/lib/utils";
 import gsap from "gsap";
 import { useGSAP } from "@gsap/react";
 import type { ShotData } from "@/lib/storyboard/constants";
+import { prefersReducedMotion } from "@/lib/motion";
 
 gsap.registerPlugin(useGSAP);
 
@@ -28,6 +29,11 @@ export function StoryboardFrame({
   useGSAP(
     () => {
       if (frameRef.current) {
+        // Reduced motion: render in final state, no entrance tween.
+        if (prefersReducedMotion()) {
+          gsap.set(frameRef.current, { opacity: 1, y: 0, scale: 1 });
+          return;
+        }
         gsap.fromTo(
           frameRef.current,
           { opacity: 0, y: 20, scale: 0.95 },
