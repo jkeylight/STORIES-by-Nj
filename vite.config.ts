@@ -24,6 +24,8 @@ export default defineConfig(() => ({
   server: {
     port: 1420,
     strictPort: true,
+    // Sandbox browser preview host (dev-server only; Tauri unaffected)
+    allowedHosts: true,
     host: host || false,
     hmr: host
       ? {
