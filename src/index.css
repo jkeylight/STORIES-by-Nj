@@ -1,0 +1,128 @@
+@import "tailwindcss";
+
+/* ── Director's Viewfinder · Design Tokens (Tailwind v4 CSS-first) ───────── */
+@theme {
+  /* Cinematic Dark Mode Palette */
+  --color-background: #0a0a0c; /* Deep obsidian */
+  --color-surface: #141418; /* Slightly elevated surface */
+  --color-surface-highlight: #1e1e24; /* Hover/active states */
+  --color-border: #2a2a32; /* Subtle, low-contrast borders */
+  --color-primary: #e2e2e8; /* Off-white — reduces eye strain */
+  --color-secondary: #8b8b9e; /* Muted text for metadata */
+  --color-accent: #d4a373; /* Warm gold/amber — active/focus */
+  --color-danger: #ef4444;
+
+  /* Type scale */
+  --font-sans: "Inter Variable", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", monospace;
+  --font-serif: "Merriweather Variable", Georgia, serif;
+
+  /* Motion tokens */
+  --ease-cinematic: cubic-bezier(0.16, 1, 0.3, 1);
+  --duration-focus: 600ms;
+  --duration-panel: 420ms;
+  --duration-micro: 200ms;
+}
+
+/* ── Base ────────────────────────────────────────────────────────────────── */
+@layer base {
+  :root {
+    /* Lenis Smooth Scroll Requirement */
+    html.lenis,
+    html.lenis body {
+      height: auto;
+    }
+    .lenis.lenis-smooth {
+      scroll-behavior: auto !important;
+    }
+    .lenis.lenis-smooth [data-lenis-prevent] {
+      overscroll-behavior: contain;
+    }
+    .lenis.lenis-stopped {
+      overflow: hidden;
+    }
+
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-background text-primary font-sans antialiased;
+    @apply selection:bg-accent/30 selection:text-accent;
+    /* Native OS scroll bounce off — desktop-app feel */
+    overscroll-behavior: none;
+    margin: 0;
+  }
+
+  /* Custom scrollbar (Webkit desktop) */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    @apply bg-background;
+  }
+  ::-webkit-scrollbar-thumb {
+    @apply bg-surface-highlight rounded-full;
+    transition: background-color var(--duration-micro) var(--ease-cinematic);
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    @apply bg-secondary;
+  }
+
+  /* Keyboard-only focus — never ring on mouse click */
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-accent/70;
+  }
+  :focus:not(:focus-visible) {
+    outline: none;
+  }
+}
+
+/* ── Motion safety: global prefers-reduced-motion kill-switch ────────────── */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ── Components ──────────────────────────────────────────────────────────── */
+@utility glass-panel {
+  @apply bg-surface/80 backdrop-blur-md border border-border shadow-xl;
+}
+
+@utility focus-ring {
+  @apply focus-visible:outline-2 focus-visible:outline-accent/50
+    focus-visible:outline-offset-2;
+}
+
+/* ── ProseMirror editor surface ──────────────────────────────────────────── */
+@layer components {
+  .editor-surface {
+    @apply font-serif text-primary;
+    caret-color: var(--color-accent);
+  }
+  .editor-surface:focus,
+  .editor-surface:focus-within {
+    outline: none;
+  }
+  .editor-surface p {
+    @apply my-3 leading-relaxed;
+  }
+  .editor-surface h1 {
+    @apply font-sans text-3xl font-semibold mt-8 mb-4;
+  }
+  .editor-surface h2 {
+    @apply font-sans text-2xl font-semibold mt-6 mb-3;
+  }
+}
